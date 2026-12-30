@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SO-101 Console - Elastic Beanstalk single instance behind CloudFront
+
+Parameters:
+  Bucket: { Type: String }
+  Key: { Type: String }
+  SolutionStack: { Type: String }
+  Cname: { Type: String, Description: "<name>.<region>.elasticbeanstalk.com" }
+  AccessCode: { Type: String, NoEcho: true, MinLength: 12 }
+  InstanceType: { Type: String, Default: t4g.small }
+
+Resources:
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: ["arn:aws:iam::aws:policy/AWSElasticBeanstalkWebTier"]
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref InstanceRole] }
+
+  Application:
+    Type: AWS::ElasticBeanstalk::Application
+  Version:
+    Type: AWS::ElasticBeanstalk::ApplicationVersion
+    Properties:
+      ApplicationName: !Ref Application
+      SourceBundle: { S3Bucket: !Ref Bucket, S3Key: !Ref Key }
+  Environment:
+    Type: AWS::ElasticBeanstalk::Environment
+    Properties:
+      ApplicationName: !Ref Application
+      CNAMEPrefix: !Ref Cname
+      SolutionStackName: !Ref SolutionStack
+      VersionLabel: !Ref Version
+      OptionSettings:
+        # 로봇 상태를 프로세스 하나가 맡으므로 서버도 하나만 둔다. 로드밸런서도 필요 없다.
+        - { Namespace: "aws:elasticbeanstalk:environment", OptionName: EnvironmentType, Value: SingleInstance }
+        - { Namespace: "aws:ec2:instances", OptionName: InstanceTypes, Value: !Ref InstanceType }
+        - { Namespace: "aws:ec2:instances", OptionName: SupportedArchitectures, Value: arm64 }
+        - { Namespace: "aws:autoscaling:launchconfiguration", OptionName: IamInstanceProfile, Value: !Ref InstanceProfile }
+        - { Namespace: "aws:autoscaling:launchconfiguration", OptionName: RootVolumeType, Value: gp3 }
+        - { Namespace: "aws:autoscaling:launchconfiguration", OptionName: RootVolumeSize, Value: "12" }
+        - { Namespace: "aws:autoscaling:launchconfiguration", OptionName: DisableIMDSv1, Value: "true" }
+        - { Namespace: "aws:elasticbeanstalk:application:environment", OptionName: CONSOLE_ACCESS_CODE, Value: !Ref AccessCode }
+        - { Namespace: "aws:elasticbeanstalk:application:environment", OptionName: CONSOLE_SEED_DEMO, Value: "1" }
+
+  # HTTPS 주소를 만들고, 3D 모델처럼 바뀌지 않는 파일을 가까운 곳에서 보내 준다.
+  Cdn:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: Environment
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: app
+            DomainName: !Sub "${Cname}.${AWS::Region}.elasticbeanstalk.com"
+            CustomOriginConfig: { OriginProtocolPolicy: http-only }
+        DefaultCacheBehavior:
+          TargetOriginId: app
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # AllViewerExceptHostHeader
+          Compress: true
+        CacheBehaviors:
+          - PathPattern: /assets/*
+            TargetOriginId: app
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+            Compress: true
+          - PathPattern: /so101/*
+            TargetOriginId: app
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+
+Outputs:
+  Url: { Value: !Sub "https://${Cdn.DomainName}" }

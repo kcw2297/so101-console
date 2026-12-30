@@ -1,0 +1,10 @@
+services:
+  console:
+    build: .
+    # 접속 코드 없이 쓰므로 이 컴퓨터에서만 열리게 둔다.
+    ports: ["127.0.0.1:8000:8000"]
+    environment: { CONSOLE_SEED_DEMO: "1" }
+    volumes: ["console-data:/data"]
+    restart: unless-stopped
+volumes:
+  console-data:
