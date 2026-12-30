@@ -80,10 +80,11 @@ AWS CLI에 로그인한 상태에서 실행합니다. 커밋된 코드만 올라
 
 ```bash
 CONSOLE_ACCESS_CODE=<12자 이상> deploy/deploy.sh                    # 끝나면 https 주소가 나온다
+deploy/power.sh start                                             # 켜기 (stop, status도 가능)
 aws cloudformation delete-stack --stack-name so101-console        # 모두 지우기
 ```
 
-Elastic Beanstalk 서버 한 대(t4g.small)와 CloudFront를 만듭니다. 서버는 켜 둔 동안 계속 요금이 나옵니다. 데이터는 그 서버의 디스크에만 있어, 서버가 교체되면 예시만 남습니다.
+Elastic Beanstalk 서버 한 대(t4g.small)와 CloudFront를 만듭니다. 서버는 매일 밤 12시(한국 시간)에 저절로 꺼지고, 켜는 것은 직접 해야 합니다. 껐다 켜도 데이터는 남지만, 꺼져 있어도 디스크와 IP 주소 요금은 나옵니다. 데이터는 그 서버의 디스크에만 있어, 서버가 교체되면 예시만 남습니다.
 
 `CONSOLE_ACCESS_CODE`를 정하면 보기는 누구나 할 수 있고, 로봇 조작과 데이터 변경은 코드를 넣은 사람만 할 수 있습니다. 정하지 않으면 누구나 조작할 수 있으므로 인터넷에 열 때는 꼭 정하세요.
 

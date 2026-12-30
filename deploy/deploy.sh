@@ -7,6 +7,9 @@ cd "$(dirname "$0")/.."
 export AWS_REGION="${AWS_REGION:-ap-northeast-2}" AWS_DEFAULT_REGION="${AWS_REGION:-ap-northeast-2}"
 stack=so101-console
 
+# 꺼진 서버에는 새 버전을 올릴 수 없다.
+if aws cloudformation describe-stacks --stack-name "$stack" >/dev/null 2>&1; then deploy/power.sh start; fi
+
 account=$(aws sts get-caller-identity --query Account --output text)
 bucket=$(aws elasticbeanstalk create-storage-location --query S3Bucket --output text)
 platform=$(aws elasticbeanstalk list-available-solution-stacks --output text \
@@ -21,4 +24,4 @@ params=(Bucket="$bucket" Key="$key" SolutionStack="$platform" Cname="$stack-$(pr
 [[ -n "${CONSOLE_ACCESS_CODE:-}" ]] && params+=(AccessCode="$CONSOLE_ACCESS_CODE")
 aws cloudformation deploy --stack-name "$stack" --template-file deploy/template.yaml \
   --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --parameter-overrides "${params[@]}"
-aws cloudformation describe-stacks --stack-name "$stack" --query "Stacks[0].Outputs[0].OutputValue" --output text
+aws cloudformation describe-stacks --stack-name "$stack" --query "Stacks[0].Outputs[?OutputKey=='Url'].OutputValue" --output text
