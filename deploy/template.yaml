@@ -10,6 +10,33 @@ Parameters:
   InstanceType: { Type: String, Default: t4g.small }
 
 Resources:
+  # 계정에 있는 다른 서비스와 섞이지 않게 전용 네트워크를 만든다.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties: { CidrBlock: 10.101.0.0/24, EnableDnsSupport: true, EnableDnsHostnames: true }
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.101.0.0/26
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Gateway }
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  Route:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties: { RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Gateway }
+  SubnetRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable }
+
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -30,6 +57,7 @@ Resources:
       SourceBundle: { S3Bucket: !Ref Bucket, S3Key: !Ref Key }
   Environment:
     Type: AWS::ElasticBeanstalk::Environment
+    DependsOn: [Route, SubnetRoute]
     Properties:
       ApplicationName: !Ref Application
       CNAMEPrefix: !Ref Cname
@@ -38,6 +66,9 @@ Resources:
       OptionSettings:
         # 로봇 상태를 프로세스 하나가 맡으므로 서버도 하나만 둔다. 로드밸런서도 필요 없다.
         - { Namespace: "aws:elasticbeanstalk:environment", OptionName: EnvironmentType, Value: SingleInstance }
+        - { Namespace: "aws:ec2:vpc", OptionName: VPCId, Value: !Ref Vpc }
+        - { Namespace: "aws:ec2:vpc", OptionName: Subnets, Value: !Ref Subnet }
+        - { Namespace: "aws:ec2:vpc", OptionName: AssociatePublicIpAddress, Value: "true" }
         - { Namespace: "aws:ec2:instances", OptionName: InstanceTypes, Value: !Ref InstanceType }
         - { Namespace: "aws:ec2:instances", OptionName: SupportedArchitectures, Value: arm64 }
         - { Namespace: "aws:autoscaling:launchconfiguration", OptionName: IamInstanceProfile, Value: !Ref InstanceProfile }
