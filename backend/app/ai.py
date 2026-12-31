@@ -1,6 +1,7 @@
 """학습, 추론, 에이전트 API."""
 
 import asyncio
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException
@@ -190,13 +191,19 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
         start(me, await asyncio.to_thread(prepare))
 
     # ---- 자동 수집 -------------------------------------------------
+    looked: dict[tuple[Path, ...], list[Demo]] = {}
+
     def examples(s: Session, dataset_id: int) -> tuple[Dataset, list[Demo]]:
         d = s.get(Dataset, dataset_id)
         if not d:
             raise HTTPException(404, "데이터셋을 찾을 수 없어요.")
         paths = [queue.data_dir / e.path for e in d.episodes
                  if e.grade != "BAD" and not {AUTO, TRIAL} & set(e.tags)]
-        return d, load_demos([p for p in paths if p.exists() and "wrist" in cameras(p)], d.fps, eyes)
+        paths = tuple(p for p in paths if p.exists() and "wrist" in cameras(p))
+        if paths not in looked:  # 시연의 화면을 다시 읽는 데 몇 초 걸린다
+            looked.clear()
+            looked[paths] = load_demos(paths, d.fps, eyes)
+        return d, looked[paths]
 
     @r.get("/collect")
     def collect_info(dataset_id: int, s: Db):

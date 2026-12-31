@@ -105,7 +105,7 @@ def test_miss_is_saved_as_bad(lab):
     assert wait(lambda: api.get("/api/collect?dataset_id=1").json()["counts"]["자동 시연"]["all"]) == 1
 
 
-@pytest.mark.parametrize(("spot", "why"), [(None, "찾지 못했어요"), ((0.6, 0.0), "너무 멀어요")])
+@pytest.mark.parametrize(("spot", "why"), [(None, "휴지를 찾지 못했어요"), ((0.6, 0.0), "너무 멀어요")])
 def test_does_not_move_when_unsure(lab, spot, why):
     api, world, demo = lab
     world.spot = None if spot is None else np.array(spot)
@@ -113,6 +113,13 @@ def test_does_not_move_when_unsure(lab, spot, why):
     run = finish(api)
     assert run["status"] == "failed" and why in run["message"]
     assert len(api.get("/api/datasets/1/episodes").json()) == 2
+
+
+def test_needs_to_see_the_box(lab):
+    api, world, _ = lab
+    world.box = None
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    assert "상자를 찾지 못했어요" in finish(api)["message"]
 
 
 def test_stop_discards(lab):

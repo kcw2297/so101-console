@@ -1,4 +1,4 @@
-"""손목 카메라(640x480)로 바닥의 휴지가 어디 있는지, 손가락 사이에 휴지가 있는지 본다.
+"""손목 카메라(640x480)로 바닥의 휴지와 상자가 어디 있는지, 손가락 사이에 휴지가 있는지 본다.
 
 카메라가 그리퍼에 붙어 있어서, 관절 값을 알면 카메라의 위치와 방향도 안다. 화면 속 휴지를 지나는
 시선이 바닥과 만나는 곳이 휴지 자리다. 위 카메라와 달리 카메라가 밀리거나 돌아가도 다시 맞출 필요가 없다.
@@ -19,6 +19,8 @@ ROTATION = (0.606552, -0.632422, 1.566908)  # 그리퍼에서 카메라로 가�
 SHIFT = (-0.007532, 0.02836, 0.042373)  # 미터. 카메라에서 본 점 = R @ 그리퍼에서 본 점 + SHIFT
 FLOOR_Z, TISSUE_Z = -0.0025, 0.015  # 바닥 높이와, 바닥에서 휴지 가운데까지
 PURPLE = (112, 85, 30), (140, 255, 255)  # 로봇 손가락의 색 (HSV)
+BOX_WIDTH = 0.157  # 주황색 상자 앞면의 너비 (m)
+BOX_MAX_LIFT = -65.0  # 어깨가 이보다 접혀 있어야 상자를 본다 (도)
 MIN_STEP, MIN_EDGE = 60, 0.78  # 휴지의 테두리는 바닥에 비친 빛보다 뚜렷하다
 
 
@@ -70,6 +72,47 @@ def find_tissue(bgr: np.ndarray) -> tuple[float, float] | None:
     return best
 
 
+def find_box(bgr: np.ndarray) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """주황색 앞면이 바닥과 만나는 모서리의 왼쪽 끝과 오른쪽 끝 픽셀."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    face = cv2.inRange(hsv, (0, 110, 58), (15, 230, 160)) | cv2.inRange(hsv, (175, 110, 58), (180, 230, 160))
+    face = cv2.morphologyEx(face, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    face = cv2.morphologyEx(face, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(face)
+    if n < 2:
+        return None
+    i = 1 + int(stats[1:, 4].argmax())
+    x0, y0, w, h, area = (int(v) for v in stats[i])
+    if area < 6000 or w < 150 or y0 + h > 380:
+        return None
+    # 앞면 바로 아래에는 밝은 단면이 있고, 그 아래 바닥에 닿는 곳이 가장 어둡다
+    value = cv2.blur(hsv[:, :, 2], (9, 3)).astype(np.float32)
+    points = []
+    for x in range(x0 + 6, x0 + w - 6, 4):
+        rows = np.flatnonzero(labels[:, x] == i)
+        if len(rows) < 12:
+            continue
+        a, b = max(rows[-1] - 45, rows[0] + 8), min(rows[-1] + 45, 470)
+        y = a + int(value[a:b, x].argmin())
+        if value[y, x] < 0.8 * np.median(value[rows, x]) and a < y < b - 1:
+            points.append((x, y))
+    if len(points) < 20:
+        return None
+    xs, ys = np.array(points, float).T
+    rng, best = np.random.default_rng(0), np.zeros(len(xs), bool)
+    for _ in range(150):  # 벗어난 점을 빼고 직선을 맞춘다 (RANSAC)
+        j, k = rng.choice(len(xs), 2, replace=False)
+        if abs(xs[j] - xs[k]) >= 40:
+            on_line = np.abs(ys - ys[j] - (ys[k] - ys[j]) / (xs[k] - xs[j]) * (xs - xs[j])) < 5
+            best = on_line if on_line.sum() > best.sum() else best
+    if best.mean() < 0.5 or np.ptp(xs[best]) < 110:
+        return None
+    slope, c = np.polyfit(xs[best], ys[best], 1)
+    if abs(slope) > 0.7:
+        return None
+    return (float(x0), slope * x0 + c), (float(x0 + w), slope * (x0 + w) + c)
+
+
 def on_floor(pixel: tuple[float, float], q: np.ndarray, height: float) -> np.ndarray | None:
     """관절 값이 q일 때 그 픽셀에 보이는, 바닥에서 height 위에 있는 점의 (x, y). 로봇 받침 기준 미터."""
     at, r = tool(np.asarray(q, float)), cv2.Rodrigues(np.array(ROTATION))[0]
@@ -101,7 +144,22 @@ class Vision:
         return xy if xy is not None and 0.15 < xy[0] < 0.45 and abs(xy[1]) < 0.25 else None
 
     def locate_box(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
-        return None
+        """상자 앞면 아래 모서리의 가운데. 팔을 뻗으면 잘못 볼 때가 많아 접혀 있을 때만 본다."""
+        img = self._open(jpeg) if q[1] < BOX_MAX_LIFT else None
+        edge = find_box(img) if img is not None else None
+        if edge is None:
+            return None
+        ends = [on_floor(p, q, 0.0) for p in edge]
+        if ends[0] is None or ends[1] is None:
+            return None
+        left, right = ends
+        cut = [edge[0][0] < 4, edge[1][0] > 636]  # 화면 밖으로 잘린 끝
+        width = float(np.hypot(*(left - right)))
+        if all(cut) or width > 0.2 or (not any(cut) and width < 0.125):  # 앞면만 본 것이 아니다
+            return None
+        half = (left - right) / width * BOX_WIDTH / 2
+        xy = right + half if cut[0] else left - half if cut[1] else (left + right) / 2
+        return xy if 0.3 < xy[0] < 0.7 and abs(xy[1]) < 0.35 else None
 
     def held(self, jpeg: bytes) -> bool:
         """빈손이면 고정된 손가락 끝의 보라색이 보이고, 휴지를 쥐면 휴지에 가려진다."""

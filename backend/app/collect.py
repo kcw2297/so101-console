@@ -4,7 +4,8 @@
 물건을 제자리로 돌려놓는 일과 다음 한 번을 시작하는 일은 사람이 한다.
 """
 
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
@@ -23,6 +24,7 @@ from .warp import Demo, TooFar, moments, nearest
 AUTO, TRIAL = "자동 시연", "모델 실행"  # 스스로 기록한 에피소드에 붙이는 태그
 LOOKS = 8  # 휴지 위치는 여러 번 보고 가운데 값을 쓴다
 SPREAD = 0.025  # 볼 때마다 이보다 크게 달라지면 믿지 않는다 (m)
+SEE_BOX = {"elbow_flex": -12.0, "wrist_flex": -7.0}  # 시작 자세에서 이만큼 들면 상자의 앞면이 보인다 (도)
 CHECK_SEC = 0.15
 CARRY_SEC = 0.7  # 이만큼은 계속 들고 있어야 집은 것으로 본다
 NEAR_BOX = 0.07  # 시연에서 놓던 자리와 이만큼 가까우면 상자 위로 본다
@@ -36,18 +38,20 @@ class Eyes(Protocol):
     def held(self, jpeg: bytes) -> bool: ...
 
 
-def _first_look(path: Path, state: np.ndarray, look) -> np.ndarray | None:
-    """시연 첫 화면들에서 본 자리. 실행할 때와 같은 자세, 같은 방법으로 본다."""
-    seen = [at for i in range(LOOKS) if (at := look(read_image(path, "wrist", i), state[i])) is not None]
+def _middle(look, path: Path, state: np.ndarray, frames: Iterable[int]) -> np.ndarray | None:
+    """여러 화면에서 본 자리의 가운데 값."""
+    seen = [at for i in frames if (at := look(read_image(path, "wrist", i), state[i])) is not None]
     return np.median(seen, axis=0) if len(seen) >= LOOKS / 2 else None
 
 
 def load_demos(paths: list[Path], fps: int, eyes: Eyes) -> list[Demo]:
     """본보기로 쓸 수 있는 시연만 고른다. 한 번에 집지 못하고 다시 집은 시연은 뺀다."""
-    out = []
+    out, boxes = [], []
     for path in paths:
         e = read_episode(path)
         state, action = np.array(e["state"], float), np.array(e["action"], float)
+        if (box := _middle(eyes.locate_box, path, state, range(0, len(state), 3))) is not None:
+            boxes.append(box)
         try:
             grasp, release = moments(action[:, 5], fps)
         except ValueError:
@@ -58,12 +62,14 @@ def load_demos(paths: list[Path], fps: int, eyes: Eyes) -> list[Demo]:
         level = before.max() / 2
         if (before[: open_at] > level).any() and (np.diff((before > level).astype(int)) == 1).sum() > 1:
             continue
-        spot, box = (_first_look(path, state, look) for look in (eyes.locate, eyes.locate_box))
-        if spot is None:
+        # 실행할 때와 같은 자세, 같은 방법으로 본 자리여야 서로 비교할 수 있다.
+        if (spot := _middle(eyes.locate, path, state, range(LOOKS))) is None:
             continue
         # 닫으라고 한 뒤 손가락이 실제로 다 닫히기까지 조금 걸린다.
-        out.append(Demo(path, fps, state, action, min(grasp + int(0.2 * fps), release - 1), release, spot, box))
-    return out
+        out.append(Demo(path, fps, state, action, min(grasp + int(0.2 * fps), release - 1), release, spot))
+    # 상자가 안 보이는 시연도 있다. 녹화하는 동안 상자는 그대로 두었다고 본다.
+    box = np.median(boxes, axis=0) if boxes else None
+    return [replace(d, box=box) for d in out]
 
 
 class Judge:
@@ -142,14 +148,24 @@ class CollectTask(Task):
                                                          "shoulder_pan", "gripper"))
         yield from self._pause(0.5)
         self.say("휴지를 찾고 있어요")
-        spot, box = yield from self._find(driver)
+        spot = yield from self._find(driver, self.eyes.locate, "휴지")
+        box = None
+        if self.demos[0].box is not None:
+            self.say("상자를 찾고 있어요")
+            look = self.start.copy()
+            for name, by in SEE_BOX.items():
+                look[NAMES.index(name)] += by
+            yield from self._one_by_one(driver, look, tuple(SEE_BOX))
+            yield from self._pause(0.5)
+            box = yield from self._find(driver, self.eyes.locate_box, "상자")
+            yield from self._one_by_one(driver, self.start, tuple(reversed(SEE_BOX)))
         try:
             index, path = nearest(self.demos, spot, driver.limits(), box)
         except TooFar as e:
             raise TaskFailed(str(e)) from e
         demo = self.demos[index]
         over = tool(demo.state[demo.release])[:2, 3]
-        self.judge = Judge(over if box is None or demo.box is None else over + box - demo.box)
+        self.judge = Judge(over if box is None else over + box - demo.box)
         x, y = spot * 100
         self.rec.phase = "recording"
         if self.policy:
@@ -172,24 +188,21 @@ class CollectTask(Task):
         while self.elapsed < until:
             yield
 
-    def _find(self, driver: RobotDriver) -> Generator[None, None, tuple[np.ndarray, np.ndarray | None]]:
-        """(휴지 자리, 상자 자리). 상자가 안 보이면 시연 때와 같은 자리에 있다고 본다."""
+    def _find(self, driver: RobotDriver, look: Callable[[bytes, np.ndarray], np.ndarray | None],
+              what: str) -> Generator[None, None, np.ndarray]:
         seen: list[np.ndarray] = []
-        boxes: list[np.ndarray] = []
         for _ in range(LOOKS * 3):
-            jpeg, q = self.cameras.latest("wrist"), self._now(driver)
-            if jpeg and (at := self.eyes.locate(jpeg, q)) is not None:
+            jpeg = self.cameras.latest("wrist")
+            if jpeg and (at := look(jpeg, self._now(driver))) is not None:
                 seen.append(at)
-            if jpeg and (at := self.eyes.locate_box(jpeg, q)) is not None:
-                boxes.append(at)
-            if len(seen) >= LOOKS:
-                break
+                if len(seen) == LOOKS:
+                    break
             yield from self._pause(0.1)
         if len(seen) < LOOKS:
-            raise TaskFailed("손목 카메라에서 휴지를 찾지 못했어요. 시연 때 놓던 자리에 놓아 주세요.")
+            raise TaskFailed(f"손목 카메라에서 {what}를 찾지 못했어요. 시연 때 놓던 자리에 놓아 주세요.")
         if np.ptp(seen, axis=0).max() > SPREAD:
-            raise TaskFailed("휴지 위치가 볼 때마다 달라요. 움직이지 않는지 확인해 주세요.")
-        return np.median(seen, axis=0), np.median(boxes, axis=0) if len(boxes) >= LOOKS / 2 else None
+            raise TaskFailed(f"{what} 위치가 볼 때마다 달라요. 움직이지 않는지 확인해 주세요.")
+        return np.median(seen, axis=0)
 
     def _watch(self, driver: RobotDriver, moving: Iterator[None]) -> Iterator[None]:
         """움직이는 동안 손목 카메라로 휴지를 들고 있는지 본다."""

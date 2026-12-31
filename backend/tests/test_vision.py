@@ -8,7 +8,7 @@ cv2 = pytest.importorskip("cv2")
 from app.kinematics import tool  # noqa: E402
 from app.vision import FLOOR_Z, FOCAL, K1, ROTATION, SHIFT, TISSUE_Z, Vision, find_tissue, on_floor  # noqa: E402
 
-WOOD, WHITE, PURPLE = (70, 110, 150), (250, 240, 235), (170, 60, 110)
+WOOD, WHITE, PURPLE = (105, 135, 155), (250, 240, 235), (170, 60, 110)
 READY = np.array([0.0, -60.0, 60.0, 27.0, 0.0, 10.0])
 
 
@@ -43,6 +43,18 @@ def test_finds_the_tissue_and_nothing_on_an_empty_floor():
     assert find_tissue(floor()) is None
     assert Vision().locate(jpeg(floor()), READY) is None
     assert Vision().locate(b"broken", READY) is None
+
+
+def test_finds_the_front_of_the_box():
+    q = np.array([-7.0, -98.0, 85.0, 20.0, -6.0, 2.0])
+    middle, half = np.array([0.44, 0.03]), np.array([0.0, 0.157 / 2])
+    left, right = (project([*(middle + s * half), FLOOR_Z], q) for s in (1, -1))
+    img, up = floor(), np.array([0, -70])
+    cv2.fillPoly(img, [np.array([left, right, right + up, left + up], np.int32)], (30, 70, 140))
+    cv2.line(img, *(tuple(int(v) for v in p) for p in (left, right)), (15, 20, 25), 6)
+    seen = Vision().locate_box(jpeg(img), q)
+    assert seen is not None and np.abs(seen - middle).max() < 0.012, (seen, left, right)
+    assert Vision().locate_box(jpeg(floor()), q) is None
 
 
 def test_held_when_the_finger_tip_is_covered():
