@@ -11,10 +11,13 @@ from app.collect import DEEPER, INTO_BOX, PICK_BELOW, Judge, load_demos
 from app.config import Settings
 from app.db import Dataset, Episode, make_engine
 from app.joints import NAMES
-from app.kinematics import tool
+from app.kinematics import polar, tool
 from app.main import create_app
 from app.robot import SimDriver
 from app.storage import write_episode
+from app.warp import MOUTH, SQUEEZE_SEC, TWIST_SEC
+
+ADDED = int(TWIST_SEC * FPS) + int(SQUEEZE_SEC * FPS)  # 손목을 돌리고 꽉 쥐느라 늘어난 프레임
 
 
 class World:
@@ -23,9 +26,13 @@ class World:
     def __init__(self, driver, spot):
         self.driver, self.spot, self.box, self.held_now = driver, np.array(spot), np.array([0.45, 0.03]), False
         self.demo_spot = np.array(spot) - (0.02, 0.03)
+        self.glare = np.zeros(2)
 
     def locate(self, jpeg, q):
         return self.demo_spot if jpeg == b"w" else self.spot  # 시연 파일의 화면은 b"w"다
+
+    def core(self, jpeg, q):
+        return self.spot + self.glare  # 비친 빛이 섞인 테두리의 가운데와 다를 수 있다
 
     def locate_box(self, jpeg, q):
         return np.array([0.45, 0.0]) if jpeg == b"w" else self.box
@@ -87,10 +94,10 @@ def test_collects_a_good_episode(lab):
     assert run["status"] == "completed", run
     e = wait(lambda: [e for e in api.get("/api/datasets/1/episodes").json() if e["index"] == 2])[0]
     assert (e["grade"], e["tags"], e["instruction"]) == ("GOOD", ["자동 시연"], "휴지를 상자에"), e
-    assert abs(e["duration"] - len(demo.action) / FPS) < 0.5
+    assert abs(e["duration"] - (len(demo.action) + ADDED) / FPS) < 0.5
     frames = api.get(f"/api/episodes/{e['id']}/frames").json()
-    assert np.hypot(*(tool(np.array(frames["state"][demo.grasp]))[:2, 3] - world.spot)) < DEEPER + 0.005
-    dropped = tool(np.array(frames["state"][demo.release]))[:2, 3] - tool(demo.state[demo.release])[:2, 3]
+    assert np.hypot(*(tool(np.array(frames["state"][demo.grasp + ADDED - 6]))[:2, 3] - world.spot)) < DEEPER + 0.005
+    dropped = tool(np.array(frames["state"][demo.release + ADDED]))[:2, 3] - tool(demo.state[demo.release])[:2, 3]
     assert np.hypot(*(dropped - (0, 0.03) - INTO_BOX)) < 0.01  # 상자가 옮겨진 만큼 옮겨 놓는다
     # 스스로 만든 것은 다시 본보기로 쓰지 않는다
     assert api.get("/api/collect?dataset_id=1").json() == {
@@ -140,8 +147,41 @@ def test_looks_again_from_above(lab):
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
     assert [x["text"] for x in run["log"] if "다르게" in x["text"]] == [
-        "휴지 위에서 3.0cm 다르게 보여요", "휴지 위에서 0.0cm 다르게 보여요", "집기 직전 높이에서 0.0cm 다르게 보여요"], run
+        "휴지 위에서 3.0cm 다르게 보여요", "휴지 위에서 0.0cm 다르게 보여요", "집기 직전 높이에서 0.0cm 다르게 보여요",
+        "두 손가락 사이에서 0mm 다르게 보여요"], run
     assert "상자 위에서 놓았어요" in run["log"][-1]["text"]
+
+
+def test_looks_around_for_it(lab):
+    """시작 자세에서 안 보여도 받침을 돌려서 찾는다."""
+    api, world, demo = lab
+    start = demo.action[0]
+
+    def locate(jpeg, q):
+        if jpeg == b"w":
+            return world.demo_spot
+        return None if np.abs(q - start)[:5].max() < 5 else world.spot
+
+    world.locate = locate
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert "안 보여서 다른 자세에서 찾아봐요" in [x["text"] for x in run["log"]], run
+    assert "상자 위에서 놓았어요" in run["log"][-1]["text"], run
+
+
+def test_bright_core_goes_between_the_fingers(lab):
+    """비친 빛이 섞여 테두리의 가운데가 틀려도, 가장 밝은 곳을 두 손가락 사이에 둔다."""
+    api, world, demo = lab
+    world.glare = np.array([0.005, 0.008])
+    core = world.spot + world.glare
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert "두 손가락 사이에서 0mm 다르게 보여요" in [x["text"] for x in run["log"]], run
+    e = wait(lambda: [e for e in api.get("/api/datasets/1/episodes").json() if e["index"] == 2])[0]
+    q = np.array(api.get(f"/api/episodes/{e['id']}/frames").json()["state"][demo.grasp + ADDED - 6])
+    a = np.radians(polar(tool(q)[:2, 3])[1])
+    at = (core - tool(q)[:2, 3]) @ np.array([[np.cos(a), np.sin(a)], [np.sin(a), -np.cos(a)]])
+    assert np.abs(at - MOUTH).max() < 0.002, run
 
 
 def test_needs_to_see_the_box(lab):

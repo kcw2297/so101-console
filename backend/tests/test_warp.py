@@ -8,7 +8,7 @@ import pytest
 
 from app.joints import JOINTS
 from app.kinematics import move, polar, tool
-from app.warp import Demo, TooFar, moments, nearest, warp
+from app.warp import LEVEL_LOWER, LEVEL_ROLL, Demo, TooFar, level, moments, nearest, warp
 
 FPS = 30
 LIMITS = {j.name: (j.lower - 4, j.upper + 4) for j in JOINTS}
@@ -85,3 +85,16 @@ def test_too_far():
         warp(d, d.spot + (0.12, 0), LIMITS)
     with pytest.raises(TooFar):
         nearest([d], d.spot + (0, 0.3), LIMITS)
+
+
+def test_level_turns_the_wrist_around_the_finger_tip():
+    """손목만 돌고 손가락 끝은 제자리에서 조금 내려간다. 집기 전과 놓은 뒤는 그대로다."""
+    d = make_demo()
+    d = replace(d, low=d.grasp - 12)
+    out = level(d.action, d)
+    added = len(out) - len(d.action)
+    assert abs(out[d.grasp + 30][4] - LEVEL_ROLL) < 0.01
+    was, now = tool(d.action[d.grasp])[:3, 3], tool(out[d.grasp + 30 + 3])[:3, 3]
+    assert np.abs(now - was - (0, 0, -LEVEL_LOWER)).max() < 1e-3
+    assert np.array_equal(out[: d.low], d.action[: d.low]) and np.array_equal(out[d.release + added:], d.action[d.release:])
+    assert np.abs(np.diff(out, axis=0))[:, :5].max() * FPS < 120

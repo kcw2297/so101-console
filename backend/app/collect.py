@@ -20,12 +20,14 @@ from .robot import RobotDriver
 from .runtime import Recording
 from .storage import read_episode, read_image
 from .tasks import Task, TaskFailed
-from .warp import Demo, TooFar, moments, nearest
+from .warp import TWIST_SEC, Demo, TooFar, aim, enclose, level, moments, nearest
 
 AUTO, TRIAL = "자동 시연", "모델 실행"  # 스스로 기록한 에피소드에 붙이는 태그
 LOOKS = 8  # 휴지 위치는 여러 번 보고 가운데 값을 쓴다
 SPREAD = 0.025  # 볼 때마다 달라져도 되는 폭 (m)
 SEE_BOX = {"elbow_flex": -12.0, "wrist_flex": -7.0}  # 시작 자세에서 이만큼 들면 상자의 앞면이 보인다 (도)
+# 휴지를 찾을 때 시작 자세에서 차례로 바꿔 보는 자세 (도). 집을 수 있는 바닥 대부분을 덮고, 손가락은 시작 자세보다 낮아지지 않는다.
+LOOK_AROUND = ({}, {"shoulder_pan": -18.0}, {"shoulder_pan": 18.0}, {"elbow_flex": -40.0, "wrist_flex": 60.0})
 # 사람은 상자의 오른쪽 앞 모서리 가까이에 놓았다. 오차가 겹쳐도 들어가도록 왼쪽으로 옮겨 가운데에 가깝게 놓는다 (m)
 INTO_BOX = np.array([0.0, 0.025])
 HOVER = 0.03  # 집는 높이보다 이만큼 위까지만 미리 가 본다 (m)
@@ -33,6 +35,7 @@ LOW = 0.004  # 닫기 직전, 집는 높이 바로 위에서 한 번 더 본다 
 DEEPER = 0.010  # 실제로 집어 보니 휴지가 이만큼 더 앞에 있었다 (m)
 FAR_OFF = 0.03  # 가까이에서 본 자리가 위에서 본 자리와 이보다 다르면 가려서 잘못 본 것이다 (m)
 CLOSE_ENOUGH = 0.01  # 다시 봐도 휴지 자리가 이만큼 안에서 같으면 집으러 간다 (m)
+SETTLED = 0.004  # 두 손가락 사이에서 다시 봐도 이만큼 안에서 같으면 집는다 (m)
 SCOUTS = 4
 LAG_SEC = 0.043  # 녹화된 화면은 관절 값보다 이만큼 늦다
 CHECK_SEC = 0.15
@@ -46,6 +49,7 @@ class Eyes(Protocol):
     """손목 카메라 화면을 읽는 쪽 (vision.py)."""
 
     def locate(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None: ...
+    def core(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None: ...
     def locate_box(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None: ...
     def held(self, jpeg: bytes) -> bool: ...
 
@@ -188,14 +192,11 @@ class CollectTask(Task):
                                                          "shoulder_pan", "gripper"))
         yield from self._pause(0.5)
         self.say("휴지를 찾고 있어요")
-        spot = yield from self._find(driver, self.eyes.locate, "휴지")
+        spot = yield from self._look_around(driver)
         box = None
         if self.demos[0].box is not None:
             self.say("상자를 찾고 있어요")
-            look = self.start.copy()
-            for name, by in SEE_BOX.items():
-                look[NAMES.index(name)] += by
-            yield from self._one_by_one(driver, look, tuple(SEE_BOX))
+            yield from self._one_by_one(driver, self._from_start(SEE_BOX), tuple(SEE_BOX))
             yield from self._pause(0.5)
             box = (yield from self._find(driver, self.eyes.locate_box, "상자")) + INTO_BOX
             yield from self._one_by_one(driver, self.start, tuple(reversed(SEE_BOX)))
@@ -223,18 +224,38 @@ class CollectTask(Task):
         yield from self._one_by_one(driver, self.start, ("shoulder_lift", "elbow_flex", "shoulder_pan", "wrist_flex",
                                                          "wrist_roll", "gripper"))
 
+    def _from_start(self, by: dict[str, float]) -> np.ndarray:
+        return self.start + [by.get(n, 0.0) for n in NAMES]
+
+    def _look_around(self, driver: RobotDriver) -> Generator[None, None, np.ndarray]:
+        """시작 자세에서 안 보이면 둘러본다. 여기서는 몇 cm 틀려도 휴지 위에서 다시 보고 고친다."""
+        for by in LOOK_AROUND:
+            yield from self._one_by_one(driver, self._from_start(by), tuple(by))
+            yield from self._pause(0.5)
+            try:
+                spot, error = (yield from self._find(driver, self.eyes.locate, "휴지")), None
+            except TaskFailed as e:
+                spot, error = None, e
+            yield from self._one_by_one(driver, self.start, tuple(reversed(by)))
+            if error is None:
+                return spot
+            if by is not LOOK_AROUND[-1]:
+                self.say("안 보여서 다른 자세에서 찾아봐요")
+        raise error
+
     def _pause(self, seconds: float) -> Iterator[None]:
         until = self.elapsed + seconds
         while self.elapsed < until:
             yield
 
     def _plan(self, driver: RobotDriver, spot: np.ndarray, box: np.ndarray | None,
-              only: int | None = None, view: str = "spot", deeper: float = 0.0) -> Generator[None, None, tuple[int, np.ndarray]]:
+              only: int | None = None, view: str = "spot",
+              pick: tuple[float, float] | None = None) -> Generator[None, None, tuple[int, np.ndarray]]:
         """경로 계산은 1초 넘게 걸리기도 해서 따로 돌린다. 그동안에도 제어 루프는 멈추지 않는다."""
         # 본 자리의 오차는 시연마다 달라서, 다시 보고 고칠 때는 같은 시연(only)을 쓴다.
         demos = self.demos if only is None else [self.demos[only]]
         pool = ThreadPoolExecutor(1)
-        job = pool.submit(nearest, demos, spot, driver.limits(), box, view, deeper)
+        job = pool.submit(nearest, demos, spot, driver.limits(), box, view, pick)
         pool.shutdown(wait=False)  # 정지를 눌렀을 때 계산이 끝나기를 기다리지 않는다
         while not job.done():
             yield
@@ -270,6 +291,7 @@ class CollectTask(Task):
         오차가 지워진다. 미리 가 보는 것은 기록하지 않아서, 저장되는 동작은 한 번에 이어진다.
         """
         demo, best = self.demos[index], (spot, "spot")
+        core: np.ndarray | None = None  # 마지막으로 다시 본 휴지의 가장 밝은 곳
 
         def off(a: np.ndarray, b: np.ndarray) -> float:
             return float(np.linalg.norm(tool(a[demo.grasp])[:2, 3] - tool(b[demo.grasp])[:2, 3]))
@@ -277,7 +299,7 @@ class CollectTask(Task):
         for view, frame, where in (("near", demo.hover, "휴지 위"), ("low_near", demo.low, "집기 직전 높이")):
             if frame is None:
                 continue
-            above, trusted = path, best
+            above, trusted, before = path, best, core
             for _ in range(SCOUTS):
                 self.say(f"시연 {index + 1}번으로 {where}까지 가서 다시 봐요")
                 way = path[: frame + 1]
@@ -285,6 +307,7 @@ class CollectTask(Task):
                 yield from self._pause(0.6)
                 try:
                     seen = yield from self._find(driver, self.eyes.locate, "휴지")
+                    core = yield from self._core(driver, seen)
                 except TaskFailed:
                     if view == "near":
                         raise
@@ -298,7 +321,7 @@ class CollectTask(Task):
                 self.say(f"{where}에서 {moved * 100:.1f}cm 다르게 보여요")
                 if view == "low_near" and off(path_now, above) > FAR_OFF:
                     self.say("너무 달라서 휴지 위에서 본 자리로 가요")
-                    path, best = above, trusted
+                    path, best, core = above, trusted, before
                     break
                 path, best = path_now, (seen, view)
                 if moved < CLOSE_ENOUGH:
@@ -307,8 +330,49 @@ class CollectTask(Task):
                 if view == "near":
                     raise TaskFailed("휴지 자리가 볼 때마다 달라서 집으러 가지 않았어요.")
         self.spot = best[0]
-        _, path = yield from self._plan(driver, best[0], box, index, best[1], DEEPER)
-        return path
+        if core is None:
+            self.say("휴지의 바깥 테두리로 맞춰요")
+            return (yield from self._reach(driver, box, index, best, core))
+        # 휴지가 두 손가락 사이에 오면 손가락에 가리지 않는다. 그 자세에서 다시 보고, 더 바뀌지 않으면 집는다.
+        for _ in range(SCOUTS):
+            path = yield from self._reach(driver, box, index, best, core)
+            way = path[: demo.low + int(TWIST_SEC * demo.fps) + 1]
+            self.say(f"시연 {index + 1}번으로 휴지를 두 손가락 사이에 두고 다시 봐요")
+            yield from self._follow(driver, way)
+            yield from self._pause(0.6)
+            seen = yield from self._core(driver, core)
+            yield from self._follow(driver, way[::-1])
+            if seen is None:
+                raise TaskFailed("두 손가락 사이에서 휴지가 보이지 않아서 집으러 가지 않았어요.")
+            moved = float(np.linalg.norm(seen - core))
+            self.say(f"두 손가락 사이에서 {moved * 1000:.0f}mm 다르게 보여요")
+            core = seen
+            if moved < SETTLED:
+                break
+        self.spot = core
+        return (yield from self._reach(driver, box, index, best, core))
+
+    def _reach(self, driver: RobotDriver, box: np.ndarray | None, index: int, best: tuple[np.ndarray, str],
+               core: np.ndarray | None) -> Generator[None, None, np.ndarray]:
+        """휴지를 두 손가락 사이에 두고 집는 동작."""
+        demo = self.demos[index]
+        try:
+            pick = aim(demo, best[0], best[1], DEEPER) if core is None else enclose(demo, core)
+            _, path = yield from self._plan(driver, best[0], box, index, best[1], pick)
+            return level(path, demo)
+        except TooFar as e:
+            raise TaskFailed(str(e)) from e
+
+    def _core(self, driver: RobotDriver, spot: np.ndarray) -> Generator[None, None, np.ndarray | None]:
+        """spot에 있는 휴지의 가장 밝은 곳을 여러 번 보고 가운데 값을 쓴다."""
+        seen: list[np.ndarray] = []
+        for _ in range(LOOKS):
+            jpeg = self.cameras.latest("wrist")
+            at = self.eyes.core(jpeg, self._now(driver)) if jpeg else None
+            if at is not None and np.linalg.norm(at - spot) < SPREAD:
+                seen.append(at)
+            yield from self._pause(0.1)
+        return np.median(seen, axis=0) if len(seen) >= LOOKS / 2 else None
 
     def _watch(self, driver: RobotDriver, moving: Iterator[None]) -> Iterator[None]:
         """움직이는 동안 손목 카메라로 휴지를 들고 있는지 본다."""

@@ -24,52 +24,84 @@ BOX_MAX_LIFT = -65.0  # 어깨가 이보다 접혀 있어야 상자를 본다 (�
 MIN_STEP, MIN_EDGE = 60, 0.78  # 휴지의 테두리는 바닥에 비친 빛보다 뚜렷하다
 
 
-def _whiteness(img: np.ndarray) -> np.ndarray:
+def _whiteness(img: np.ndarray, blueness: float = 1.5) -> np.ndarray:
     """휴지는 푸른 흰색, 바닥에 비친 빛은 회색, 나무 바닥은 갈색이다."""
     blue = img[:, :, 0].astype(np.float32) - img[:, :, 2]
-    return img.max(2).astype(np.float32) + 1.5 * np.clip(blue, -40, 40)
+    return img.max(2).astype(np.float32) + blueness * np.clip(blue, -40, 40)
 
 
 def find_tissue(bgr: np.ndarray) -> tuple[float, float] | None:
     """바닥에 놓인 휴지의 가운데 픽셀."""
+    hull = tissue_outline(bgr)
+    if hull is None:
+        return None
+    m = cv2.moments(hull)
+    return m["m10"] / m["m00"], m["m01"] / m["m00"]
+
+
+def tissue_outline(bgr: np.ndarray) -> np.ndarray | None:
+    """바닥에 놓인 휴지의 테두리 픽셀 (n, 2). 비친 빛에 붙어 한 덩어리로 보이면 푸른 정도를 더 크게 봐서 떼어 낸다."""
     small = cv2.GaussianBlur(cv2.resize(bgr, (320, 240), interpolation=cv2.INTER_AREA), (3, 3), 0)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     finger = cv2.morphologyEx(cv2.inRange(hsv, *PURPLE), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     finger = cv2.dilate(finger, np.ones((7, 7), np.uint8))
     orange = cv2.dilate(cv2.inRange(hsv, (3, 150, 60), (18, 255, 255)), np.ones((9, 9), np.uint8))
-    white = _whiteness(small)
     best, best_score = None, 0.0
-    for level in range(180, 300, 10):
-        m = ((white > level) & (finger == 0)).astype(np.uint8) * 255
-        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
-            area, hull = cv2.contourArea(c), cv2.convexHull(c)
-            if not 400 <= area <= 24000 or area / max(cv2.contourArea(hull), 1) < 0.7:
-                continue
-            # 테두리를 따라가며 바로 안쪽이 바로 바깥쪽보다 얼마나 밝은지 본다
-            p = c[:, 0].astype(np.float32)
-            k = min(9, len(p) // 4)
-            t = np.roll(p, -k, 0) - np.roll(p, k, 0)
-            normal = np.stack([t[:, 1], -t[:, 0]], 1) / np.maximum(np.hypot(t[:, 0], t[:, 1]), 1)[:, None]
-            if cv2.contourArea(c, oriented=True) < 0:
-                normal = -normal
-            out, ins = np.round(p + 6 * normal).astype(int), np.round(p - 5 * normal).astype(int)
-            inside = ((out >= 1) & (out < (319, 239)) & (ins >= 0) & (ins < (320, 240))).all(1)
-            out, ins = out[inside], ins[inside]
-            clear = finger[out[:, 1], out[:, 0]] == 0
-            if clear.sum() / len(p) < 0.3:
-                continue
-            d = white[ins[clear][:, 1], ins[clear][:, 0]] - white[out[clear][:, 1], out[clear][:, 0]]
-            step, edge = float(np.median(d)), float((d > 25).mean())
-            in_box = (orange[out[:, 1], out[:, 0]] > 0).mean() > 0.12
-            if step < MIN_STEP or edge < MIN_EDGE or in_box:
-                continue
-            score = min(step, 100) * edge * area**0.25
-            if score > best_score:
-                m0 = cv2.moments(hull)
-                best, best_score = (2 * m0["m10"] / m0["m00"], 2 * m0["m01"] / m0["m00"]), score
+    for blueness, levels in ((1.5, range(180, 300, 10)), (3.0, range(220, 370, 10))):
+        white = _whiteness(small, blueness)
+        for level in levels:
+            m = ((white > level) & (finger == 0)).astype(np.uint8) * 255
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+            for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+                area, hull = cv2.contourArea(c), cv2.convexHull(c)
+                if not 400 <= area <= 24000 or area / max(cv2.contourArea(hull), 1) < 0.7:
+                    continue
+                # 테두리를 따라가며 바로 안쪽이 바로 바깥쪽보다 얼마나 밝은지 본다
+                p = c[:, 0].astype(np.float32)
+                k = min(9, len(p) // 4)
+                t = np.roll(p, -k, 0) - np.roll(p, k, 0)
+                normal = np.stack([t[:, 1], -t[:, 0]], 1) / np.maximum(np.hypot(t[:, 0], t[:, 1]), 1)[:, None]
+                if cv2.contourArea(c, oriented=True) < 0:
+                    normal = -normal
+                out, ins = np.round(p + 6 * normal).astype(int), np.round(p - 5 * normal).astype(int)
+                inside = ((out >= 1) & (out < (319, 239)) & (ins >= 0) & (ins < (320, 240))).all(1)
+                out, ins = out[inside], ins[inside]
+                clear = finger[out[:, 1], out[:, 0]] == 0
+                if clear.sum() / len(p) < 0.3:
+                    continue
+                d = white[ins[clear][:, 1], ins[clear][:, 0]] - white[out[clear][:, 1], out[clear][:, 0]]
+                step, edge = float(np.median(d)), float((d > 25).mean())
+                in_box = (orange[out[:, 1], out[:, 0]] > 0).mean() > 0.12
+                if step < MIN_STEP or edge < MIN_EDGE or in_box:
+                    continue
+                score = min(step, 100) * edge * area**0.25
+                if score > best_score:
+                    best, best_score = 2 * hull[:, 0].astype(np.float32), score
+        if best is not None:
+            break
     return best
+
+
+def find_core(bgr: np.ndarray) -> tuple[float, float] | None:
+    """휴지에서 가장 밝은 덩어리의 가운데 픽셀. 테두리 안에는 바로 옆의 비친 빛이 섞이는데, 휴지가 그보다 밝다."""
+    hull = tissue_outline(bgr)
+    if hull is None:
+        return None
+    img = cv2.GaussianBlur(bgr, (7, 7), 0)
+    finger = cv2.dilate(cv2.inRange(cv2.cvtColor(img, cv2.COLOR_BGR2HSV), *PURPLE), np.ones((11, 11), np.uint8))
+    inside = np.zeros(bgr.shape[:2], np.uint8)
+    cv2.fillConvexPoly(inside, hull.astype(np.int32), 1)
+    inside[finger > 0] = 0
+    value = img.max(2)
+    if inside.sum() < 500:
+        return None
+    bright = ((value > np.percentile(value[inside > 0], 97) - 22) & (inside > 0)).astype(np.uint8)
+    n, label, stats, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)))
+    if n < 2:
+        return None
+    ys, xs = np.nonzero(label == 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax()))
+    return float(np.percentile(xs, [5, 95]).mean()), float(np.percentile(ys, [5, 95]).mean())
 
 
 def find_box(bgr: np.ndarray) -> tuple[tuple[float, float], tuple[float, float]] | None:
@@ -142,6 +174,12 @@ class Vision:
         pixel = find_tissue(img) if img is not None else None
         xy = on_floor(pixel, q, TISSUE_Z) if pixel else None
         return xy if xy is not None and 0.15 < xy[0] < 0.45 and abs(xy[1]) < 0.25 else None
+
+    def core(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
+        """휴지에서 가장 밝은 덩어리의 가운데가 놓인 바닥 자리."""
+        img = self._open(jpeg)
+        pixel = find_core(img) if img is not None else None
+        return on_floor(pixel, q, TISSUE_Z) if pixel else None
 
     def locate_box(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
         """상자 앞면 아래 모서리의 가운데. 팔을 뻗으면 잘못 볼 때가 많아 접혀 있을 때만 본다."""

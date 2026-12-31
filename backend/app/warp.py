@@ -17,8 +17,14 @@ from .kinematics import move, polar, tool
 SETTLE_SEC = 1.0  # 집기 전 이만큼은 다 옮긴 자리에서 원래 동작대로 내려간다
 LIFT_SEC = 0.5  # 집은 뒤 이만큼 들어 올리고 나서 되돌리기 시작한다
 MAX_REACH = 0.065  # 원래 시연에서 이보다 멀면 손목 기울기나 높이를 믿을 수 없다
-MAX_TURN = 25.0
-LOWER = 0.010  # 시연보다 이만큼 낮게 집는다. 닫을 때 휴지가 고정된 손가락 밑으로 빠져나가지 않게 한다 (m)
+MAX_TURN = 30.0
+# 시연보다 이만큼 낮게 집는다. 움직이는 손가락은 닫힐 때 고정된 손가락보다 12mm 높아서, 덜 내려가면
+# 휴지 위로 지나간다. 이만큼 낮춰도 고정된 손가락과 바닥은 계산으로 10mm 떨어져 있다 (m)
+LOWER = 0.018
+# 집기 직전에 손목을 이 각도까지 돌리고 조금 더 낮춘다. 움직이는 손가락이 닫히며 지나가는 높이가 7mm쯤 낮아진다 (도, m)
+LEVEL_ROLL, LEVEL_LOWER = -50.0, 0.002
+MOUTH = (0.007, 0.012)  # 그때 고정된 손가락 끝에서 본 두 손가락 사이의 가운데 (앞, 오른쪽, m)
+TWIST_SEC, SQUEEZE_SEC = 1.0, 0.4  # 돌리는 시간과, 다 쥔 채로 기다리는 시간
 NUDGE = (0.0, 0.01, 0.02)  # 놓을 자리에 닿지 않으면 이만큼 더 안쪽에 놓는다. 그래도 상자 안이다 (m)
 CLOSE_DROP = 10.0  # 그리퍼를 이만큼 닫아야 집으려는 동작으로 본다
 
@@ -110,13 +116,26 @@ def aim(demo: Demo, spot: np.ndarray, view: str = "spot", deeper: float = 0.0) -
     return float(turn), float(reach)
 
 
+def enclose(demo: Demo, core: np.ndarray) -> tuple[float, float]:
+    """닫히는 두 손가락의 한가운데에 core가 오려면 받침을 몇 도 돌리고 얼마나 더 뻗을지."""
+    r0, a0 = polar(tool(demo.state[demo.grasp])[:2, 3])
+    r, a = polar(core)
+    side = np.arcsin(MOUTH[1] / r)
+    turn, reach = a + np.degrees(side) - a0, r * np.cos(side) - MOUTH[0] - r0
+    if abs(reach) > MAX_REACH or abs(turn) > MAX_TURN:
+        raise TooFar("휴지가 시연한 자리에서 너무 멀어요.")
+    return float(turn), float(reach)
+
+
 def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], box: np.ndarray | None = None,
-         margin: float = 2.0, lower: float = 0.0, view: str = "spot", deeper: float = 0.0) -> np.ndarray:
+         margin: float = 2.0, lower: float = 0.0, view: str = "spot",
+         pick: tuple[float, float] | None = None) -> np.ndarray:
     """물건을 spot에서 집어 box에 놓도록 바꾼 동작. 닿지 않거나 관절 범위를 벗어나면 TooFar.
 
     spot과 box는 시연 때와 같은 방법(view)으로 본 자리다. 둘을 비교해서만 쓰므로 카메라 보정이 조금 틀려도 서로 지워진다.
+    pick을 주면 spot 대신 그만큼 돌리고 뻗는다.
     """
-    pick = aim(demo, spot, view, deeper)
+    pick = pick or aim(demo, spot, view)
     drop = (0.0, 0.0)
     if box is not None and demo.box is not None:
         drop = _shift(tool(demo.state[demo.release])[:2, 3], np.asarray(box) - demo.box)
@@ -143,8 +162,33 @@ def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], b
     return out
 
 
+def level(path: np.ndarray, demo: Demo) -> np.ndarray:
+    """집기 직전에 멈춰 손목을 돌려 두 손가락의 높이를 비슷하게 하고, 쥔 뒤에 들면서 되돌리는 동작을 끼워 넣는다.
+
+    손목을 돌려도 고정된 손가락의 끝은 제자리에 있다.
+    """
+    if demo.low is None:
+        return path
+    twist, squeeze = int(TWIST_SEC * demo.fps), int(SQUEEZE_SEC * demo.fps)
+    at = np.r_[: demo.low, np.full(twist, demo.low), demo.low: demo.grasp, np.full(squeeze, demo.grasp), demo.grasp: len(path)]
+    t, held = np.arange(len(at)), demo.grasp + twist + squeeze
+    weight = _smooth((t - demo.low) / twist) * (1 - _smooth((t - held - LIFT_SEC * demo.fps) / twist))
+    out = path[at].astype(float)
+    for i in np.flatnonzero(weight):
+        q = out[i].copy()
+        q[4] += weight[i] * (LEVEL_ROLL - q[4])
+        was, now = tool(out[i])[:3, 3], tool(q)[:3, 3]
+        (r0, a0), (r1, a1) = polar(was[:2]), polar(now[:2])
+        moved = move(q, a0 - a1, r0 - r1, float(was[2] - now[2] - weight[i] * LEVEL_LOWER))
+        if moved is None:
+            raise TooFar("팔이 닿지 않는 자리예요.")
+        out[i] = moved
+    return out
+
+
 def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, float]],
-            box: np.ndarray | None = None, view: str = "spot", deeper: float = 0.0) -> tuple[int, np.ndarray]:
+            box: np.ndarray | None = None, view: str = "spot",
+            pick: tuple[float, float] | None = None) -> tuple[int, np.ndarray]:
     """새 자리로 옮길 시연을 골라 옮긴다. (시연 번호, 동작)
 
     휴지는 다룰수록 납작해져서, 낮게 집은 시연부터 쓴다. 높이가 같으면 덜 뻗어도 되는 시연을 쓴다.
@@ -159,8 +203,10 @@ def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, 
     for i in sorted(range(len(demos)), key=cost):
         for by in NUDGE if box is not None else (0.0,):
             try:
-                return i, warp(demos[i], spot, limits, None if box is None else np.asarray(box) + (by, 0),
-                               lower=LOWER, view=view, deeper=deeper)
+                to = None if box is None else np.asarray(box) + (by, 0)
+                if view == "spot" and pick is None:  # 끝까지 갈 수 있는 시연을 고른다
+                    level(warp(demos[i], spot, limits, to, lower=LOWER, pick=enclose(demos[i], spot)), demos[i])
+                return i, warp(demos[i], spot, limits, to, lower=LOWER, view=view, pick=pick)
             except TooFar as e:
                 error = e
     raise error
