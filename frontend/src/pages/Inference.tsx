@@ -10,7 +10,7 @@ export function Inference() {
   const { data: jobs } = useFetch<Job[]>("/training");
   const { data: poses } = useFetch<SavedPose[]>("/poses");
   const { data: runs, reload } = useFetch<RunRecord[]>("/runs?kind=policy", 3000);
-  const models = jobs?.flatMap((j) => [...j.checkpoints].reverse().map((step) => ({ key: `${j.id}:${step}`, name: j.name, step }))) ?? [];
+  const models = jobs?.flatMap((j) => [...j.checkpoints].reverse().map((step) => ({ key: `${j.id}:${step}`, name: j.name, step, guide: j.kind === "act" ? j.first_episode : undefined }))) ?? [];
   const [picked, setPicked] = useState(() => sessionStorage.getItem("checkpoint") ?? "");
   const [seconds, setSeconds] = useState(20);
   const [opening, setOpening] = useState(false); // ACT는 모델을 여는 데 수십 초가 걸린다
@@ -35,7 +35,7 @@ export function Inference() {
       <RobotView pose={live?.position ?? null} ghost={live?.target} caption={running ? "파란 그림자는 모델이 정한 목표" : "실시간"}>
         {running && <div className="rec" role="status">{task.title} · {task.elapsed.toFixed(0)} / {task.seconds}초</div>}
       </RobotView>
-      <LiveCameras />
+      <LiveCameras guide={model?.guide} />
       </div>
       <div className="stack">
         <section className="card">

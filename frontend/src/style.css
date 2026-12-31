@@ -88,10 +88,11 @@ main { padding: 20px 24px 40px; max-width: 1500px; }
 .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .power { display: inline-flex; gap: 5px; align-items: center; font-size: 13px; color: var(--muted); }
 .power.on { color: var(--warn); font-weight: 600; }
-.viewer:has(+ .cameras) { height: min(48vh, 440px); }
+.viewer:has(~ .cameras) { height: min(48vh, 440px); }
 .cameras { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 .camera { position: relative; border-radius: 12px; overflow: hidden; background: #14161b; color: #a9afbd; aspect-ratio: 4 / 3; }
 .camera img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.camera .guide { position: absolute; inset: 0; opacity: 0.5; }
 .camera > div { height: 100%; display: grid; place-items: center; font-size: 13px; }
 .camera figcaption { position: absolute; left: 10px; top: 8px; padding: 1px 8px; border-radius: 6px; background: #20242ccc; color: #d9dce3; }
 

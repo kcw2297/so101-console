@@ -28,7 +28,7 @@ export type TaskState = {
 };
 export type JobStatus = "queued" | "training" | "completed" | "stopped" | "failed";
 export type Job = {
-  id: number; name: string; dataset: string; episodes: number; grades: string[]; steps: number; batch_size: number;
+  id: number; name: string; dataset: string; episodes: number; first_episode: number; grades: string[]; steps: number; batch_size: number;
   learning_rate: number; save_every: number; status: JobStatus; error: string | null; checkpoints: number[];
   kind: "small" | "act";
   remote: { gpu: string; price: number | null; max_hours: number; model_repo: string | null; phase: string | null } | null;

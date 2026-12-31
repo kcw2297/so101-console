@@ -82,7 +82,8 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
         def iso(t):
             return t.isoformat() + "Z" if t else None
         return {
-            "id": j.id, "name": j.name, "dataset": j.dataset.name, "episodes": len(j.episode_ids), "grades": j.grades,
+            "id": j.id, "name": j.name, "dataset": j.dataset.name, "episodes": len(j.episode_ids),
+            "first_episode": j.episode_ids[0], "grades": j.grades,
             "steps": j.steps, "batch_size": j.batch_size, "learning_rate": j.learning_rate,
             "save_every": j.save_every, "kind": j.kind,
             "remote": {**{k: j.remote.get(k) for k in ("gpu", "price", "max_hours", "model_repo")},

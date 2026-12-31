@@ -48,21 +48,42 @@ function usePicture(path: string, everyMs: number | null) {
   return picture;
 }
 
-function Picture({ name, path, everyMs }: { name: string; path: string; everyMs: number | null }) {
+/** 녹화한 시연의 첫 장면. 지금 화면에 반투명하게 겹쳐, 물건을 시연 때와 같은 자리에 놓게 돕는다. */
+function Guide({ episode, name }: { episode: number; name: string }) {
+  const { url } = usePicture(`/episodes/${episode}/images/${name}/0`, null);
+  return url && <img className="guide" src={url} alt="녹화한 시연의 첫 장면" />;
+}
+
+function Picture({ name, path, everyMs, guide }: { name: string; path: string; everyMs: number | null; guide?: number }) {
   const { url, error } = usePicture(path, everyMs);
   const label = LABEL[name] ?? name;
   return (
     <figure className="camera">
       {url ? <img src={url} alt={label} /> : <div>{error ?? "불러오는 중"}</div>}
+      {url && guide !== undefined && <Guide episode={guide} name={name} />}
       <figcaption>{label}</figcaption>
     </figure>
   );
 }
 
-export function LiveCameras() {
+/** guide는 겹쳐 볼 에피소드. 주지 않으면 지금 화면만 보인다. */
+export function LiveCameras({ guide }: { guide?: number }) {
   const { robot } = useConsole();
+  const [on, setOn] = useState(false);
   if (!robot.cameras.length) return null;
-  return <div className="cameras">{robot.cameras.map((n) => <Picture key={n} name={n} path={`/cameras/${n}`} everyMs={100} />)}</div>;
+  return (
+    <>
+      {guide !== undefined && (
+        <label className="check">
+          <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} />
+          시연 첫 장면 겹쳐 보기 <span className="muted">두 화면의 물건이 하나로 겹치게 놓으세요</span>
+        </label>
+      )}
+      <div className="cameras">
+        {robot.cameras.map((n) => <Picture key={n} name={n} path={`/cameras/${n}`} everyMs={100} guide={on ? guide : undefined} />)}
+      </div>
+    </>
+  );
 }
 
 export function EpisodeCameras({ episode, names, index }: { episode: number; names: string[]; index: number }) {
