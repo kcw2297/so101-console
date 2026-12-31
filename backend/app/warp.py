@@ -89,17 +89,34 @@ def _shift(at: np.ndarray, by: np.ndarray) -> tuple[float, float]:
     r0, a0 = polar(at)
     r1, a1 = polar(at + by)
     if abs(r1 - r0) > MAX_REACH or abs(a1 - a0) > MAX_TURN:
-        raise TooFar("휴지나 상자가 시연한 자리에서 너무 멀어요.")
+        raise TooFar("상자가 시연한 자리에서 너무 멀어요.")
     return a1 - a0, r1 - r0
 
 
+def aim(demo: Demo, spot: np.ndarray, view: str = "spot", deeper: float = 0.0) -> tuple[float, float]:
+    """물건이 spot에 있을 때 받침을 몇 도 돌리고 얼마나 더 뻗을지. deeper는 휴지 쪽으로 더 들어가는 거리.
+
+    받침이 돌면 집게도 같이 돈다. 그래서 물건이 옮겨진 만큼 평행하게 옮기면 물건이 집게의 가운데에서 벗어난다.
+    집게에서 본 물건의 앞뒤와 좌우가 시연 때와 같아지는 자리를 찾는다.
+    """
+    r0, a0 = polar(tool(demo.state[demo.grasp])[:2, 3])
+    r1, a1 = polar(getattr(demo, view))  # 시연에서 같은 자세로 본 자리
+    ahead, side = r1 * np.cos(np.radians(a1 - a0)), r1 * np.sin(np.radians(a1 - a0))
+    r, a = polar(spot)
+    turn = a - np.degrees(np.arcsin(side / r)) - a0
+    reach = np.sqrt(r * r - side * side) - ahead + deeper
+    if abs(reach) > MAX_REACH or abs(turn) > MAX_TURN:
+        raise TooFar("휴지가 시연한 자리에서 너무 멀어요.")
+    return float(turn), float(reach)
+
+
 def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], box: np.ndarray | None = None,
-         margin: float = 2.0, lower: float = 0.0) -> np.ndarray:
+         margin: float = 2.0, lower: float = 0.0, view: str = "spot", deeper: float = 0.0) -> np.ndarray:
     """물건을 spot에서 집어 box에 놓도록 바꾼 동작. 닿지 않거나 관절 범위를 벗어나면 TooFar.
 
-    spot과 box는 시연 때와 같은 방법으로 본 자리다. 둘의 차이만 쓰므로 카메라 보정이 조금 틀려도 서로 지워진다.
+    spot과 box는 시연 때와 같은 방법(view)으로 본 자리다. 둘을 비교해서만 쓰므로 카메라 보정이 조금 틀려도 서로 지워진다.
     """
-    pick = _shift(tool(demo.state[demo.grasp])[:2, 3], np.asarray(spot) - demo.spot)
+    pick = aim(demo, spot, view, deeper)
     drop = (0.0, 0.0)
     if box is not None and demo.box is not None:
         drop = _shift(tool(demo.state[demo.release])[:2, 3], np.asarray(box) - demo.box)
@@ -127,7 +144,7 @@ def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], b
 
 
 def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, float]],
-            box: np.ndarray | None = None) -> tuple[int, np.ndarray]:
+            box: np.ndarray | None = None, view: str = "spot", deeper: float = 0.0) -> tuple[int, np.ndarray]:
     """새 자리로 옮길 시연을 골라 옮긴다. (시연 번호, 동작)
 
     휴지는 다룰수록 납작해져서, 낮게 집은 시연부터 쓴다. 높이가 같으면 덜 뻗어도 되는 시연을 쓴다.
@@ -143,7 +160,7 @@ def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, 
         for by in NUDGE if box is not None else (0.0,):
             try:
                 return i, warp(demos[i], spot, limits, None if box is None else np.asarray(box) + (by, 0),
-                               lower=LOWER)
+                               lower=LOWER, view=view, deeper=deeper)
             except TooFar as e:
                 error = e
     raise error

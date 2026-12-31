@@ -1,5 +1,6 @@
 """시연을 새 자리로 옮기는 계산. 사람이 한 것처럼 만든 시연으로 확인한다."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +52,21 @@ def test_grasp_moves_and_the_rest_stays(shift):
     assert np.array_equal(out[:, 5], d.action[:, 5])
     height = [tool(q)[2, 3] - tool(p)[2, 3] for p, q in zip(d.action, out, strict=True)]
     assert max(map(abs, height)) < 1e-3  # 어디서도 원래 시연보다 낮아지지 않는다
+
+
+@pytest.mark.parametrize("to", [(0.02, 0.06), (0.0, -0.07), (-0.02, 0.03)])
+def test_tissue_stays_centred_in_the_turned_hand(to):
+    """끌어와 집은 시연이라 휴지가 그리퍼 끝에서 떨어져 있어도, 집게에서 본 자리는 그대로다."""
+    d = make_demo()
+    d = replace(d, near=d.spot + (0.015, -0.03))
+    out = warp(d, d.near + to, LIMITS, view="near")
+
+    def in_hand(q, xy):
+        _, a = polar(tool(q)[:2, 3])
+        c, s = np.cos(np.radians(a)), np.sin(np.radians(a))
+        return np.array([[c, s], [-s, c]]) @ (np.asarray(xy) - tool(q)[:2, 3])
+
+    assert np.abs(in_hand(out[d.grasp], d.near + to) - in_hand(d.action[d.grasp], d.near)).max() < 1e-3
 
 
 def test_box_moves_the_drop_only():
