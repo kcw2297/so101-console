@@ -1,4 +1,113 @@
-"""손목 카메라로 휴지를 본다. (보정값은 시연에서 구한다)"""
+"""손목 카메라(640x480)로 바닥의 휴지가 어디 있는지, 손가락 사이에 휴지가 있는지 본다.
+
+카메라가 그리퍼에 붙어 있어서, 관절 값을 알면 카메라의 위치와 방향도 안다. 화면 속 휴지를 지나는
+시선이 바닥과 만나는 곳이 휴지 자리다. 위 카메라와 달리 카메라가 밀리거나 돌아가도 다시 맞출 필요가 없다.
+"""
+
+import numpy as np
+
+from .kinematics import tool
+
+try:
+    import cv2
+except ImportError:  # 카메라가 없는 곳(가상 로봇, 온라인 데모)에는 설치하지 않는다
+    cv2 = None
+
+# 손목 카메라의 보정값. 사람이 녹화한 시연에서 바닥 무늬가 움직이는 모습으로 맞췄다.
+FOCAL, K1 = 556.33, -0.1345  # 중심은 (320, 240), x_px = FOCAL * x * (1 + K1 * r2) + 320
+ROTATION = (0.606552, -0.632422, 1.566908)  # 그리퍼에서 카메라로 가는 회전 벡터
+SHIFT = (-0.007532, 0.02836, 0.042373)  # 미터. 카메라에서 본 점 = R @ 그리퍼에서 본 점 + SHIFT
+FLOOR_Z, TISSUE_Z = -0.0025, 0.015  # 바닥 높이와, 바닥에서 휴지 가운데까지
+PURPLE = (112, 85, 30), (140, 255, 255)  # 로봇 손가락의 색 (HSV)
+MIN_STEP, MIN_EDGE = 60, 0.78  # 휴지의 테두리는 바닥에 비친 빛보다 뚜렷하다
+
+
+def _whiteness(img: np.ndarray) -> np.ndarray:
+    """휴지는 푸른 흰색, 바닥에 비친 빛은 회색, 나무 바닥은 갈색이다."""
+    blue = img[:, :, 0].astype(np.float32) - img[:, :, 2]
+    return img.max(2).astype(np.float32) + 1.5 * np.clip(blue, -40, 40)
+
+
+def find_tissue(bgr: np.ndarray) -> tuple[float, float] | None:
+    """바닥에 놓인 휴지의 가운데 픽셀."""
+    small = cv2.GaussianBlur(cv2.resize(bgr, (320, 240), interpolation=cv2.INTER_AREA), (3, 3), 0)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    finger = cv2.morphologyEx(cv2.inRange(hsv, *PURPLE), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    finger = cv2.dilate(finger, np.ones((7, 7), np.uint8))
+    orange = cv2.dilate(cv2.inRange(hsv, (3, 150, 60), (18, 255, 255)), np.ones((9, 9), np.uint8))
+    white = _whiteness(small)
+    best, best_score = None, 0.0
+    for level in range(180, 300, 10):
+        m = ((white > level) & (finger == 0)).astype(np.uint8) * 255
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+            area, hull = cv2.contourArea(c), cv2.convexHull(c)
+            if not 400 <= area <= 24000 or area / max(cv2.contourArea(hull), 1) < 0.7:
+                continue
+            # 테두리를 따라가며 바로 안쪽이 바로 바깥쪽보다 얼마나 밝은지 본다
+            p = c[:, 0].astype(np.float32)
+            k = min(9, len(p) // 4)
+            t = np.roll(p, -k, 0) - np.roll(p, k, 0)
+            normal = np.stack([t[:, 1], -t[:, 0]], 1) / np.maximum(np.hypot(t[:, 0], t[:, 1]), 1)[:, None]
+            if cv2.contourArea(c, oriented=True) < 0:
+                normal = -normal
+            out, ins = np.round(p + 6 * normal).astype(int), np.round(p - 5 * normal).astype(int)
+            inside = ((out >= 1) & (out < (319, 239)) & (ins >= 0) & (ins < (320, 240))).all(1)
+            out, ins = out[inside], ins[inside]
+            clear = finger[out[:, 1], out[:, 0]] == 0
+            if clear.sum() / len(p) < 0.3:
+                continue
+            d = white[ins[clear][:, 1], ins[clear][:, 0]] - white[out[clear][:, 1], out[clear][:, 0]]
+            step, edge = float(np.median(d)), float((d > 25).mean())
+            in_box = (orange[out[:, 1], out[:, 0]] > 0).mean() > 0.12
+            if step < MIN_STEP or edge < MIN_EDGE or in_box:
+                continue
+            score = min(step, 100) * edge * area**0.25
+            if score > best_score:
+                m0 = cv2.moments(hull)
+                best, best_score = (2 * m0["m10"] / m0["m00"], 2 * m0["m01"] / m0["m00"]), score
+    return best
+
+
+def on_floor(pixel: tuple[float, float], q: np.ndarray, height: float) -> np.ndarray | None:
+    """관절 값이 q일 때 그 픽셀에 보이는, 바닥에서 height 위에 있는 점의 (x, y). 로봇 받침 기준 미터."""
+    at, r = tool(np.asarray(q, float)), cv2.Rodrigues(np.array(ROTATION))[0]
+    a = (np.array(pixel) - (320, 240)) / FOCAL
+    u = a.copy()
+    for _ in range(12):  # 렌즈가 휘어 보이게 한 만큼 되돌린다
+        u = a / (1 + K1 * min(float(u @ u), 1.5))
+    eye = at[:3, :3] @ (r.T @ -np.array(SHIFT)) + at[:3, 3]
+    ray = at[:3, :3] @ (r.T @ np.array([*u, 1.0]))
+    if ray[2] > -0.05:  # 거의 수평이거나 위를 보고 있다
+        return None
+    return (eye + (FLOOR_Z + height - eye[2]) / ray[2] * ray)[:2]
+
+
 class Vision:
-    def locate(self, jpeg, q): return None
-    def held(self, jpeg): return False
+    """멈춰 있을 때 본다. 화면은 관절 값보다 0.04초쯤 늦다."""
+
+    @staticmethod
+    def _open(jpeg: bytes) -> np.ndarray | None:
+        if cv2 is None:
+            return None
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        return img if img is not None and img.shape[:2] == (480, 640) else None
+
+    def locate(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
+        img = self._open(jpeg)
+        pixel = find_tissue(img) if img is not None else None
+        xy = on_floor(pixel, q, TISSUE_Z) if pixel else None
+        return xy if xy is not None and 0.15 < xy[0] < 0.45 and abs(xy[1]) < 0.25 else None
+
+    def locate_box(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
+        return None
+
+    def held(self, jpeg: bytes) -> bool:
+        """빈손이면 고정된 손가락 끝의 보라색이 보이고, 휴지를 쥐면 휴지에 가려진다."""
+        img = self._open(jpeg)
+        if img is None:
+            return False
+        hsv = cv2.cvtColor(cv2.GaussianBlur(img[320:384, 192:256], (5, 5), 0), cv2.COLOR_BGR2HSV)
+        purple = cv2.inRange(hsv, *PURPLE)[20:50, 18:48]
+        return bool((purple > 0).mean() < 0.85)

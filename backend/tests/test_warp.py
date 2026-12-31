@@ -15,14 +15,15 @@ FOLDED, OVER, DOWN, BOX = (np.array(q, float) for q in (
     [0, -98, 97, 27, 0, 3], [2, -20, 40, 60, 0, 40], [2, 15, 30, 45, 0, 40], [4, 10, -20, 60, 0, 12]))
 
 
-def make_demo() -> Demo:
+def make_demo(box=None) -> Demo:
     closed = DOWN.copy()
     closed[5] = 12
     keys = [(0, FOLDED), (0.5, FOLDED), (3, OVER), (5, DOWN), (5.5, DOWN), (6.2, closed), (7, closed),
             (9, BOX), (10, BOX), (10.5, BOX + [0, 0, 0, 0, 0, 30]), (12, FOLDED + [0, 0, 0, 0, 0, 37]), (14, FOLDED)]
     t = np.arange(14 * FPS) / FPS
     action = np.stack([np.interp(t, [k for k, _ in keys], [q[i] for _, q in keys]) for i in range(6)], axis=1)
-    return Demo(Path("x"), FPS, action, action, *moments(action[:, 5], FPS))
+    grasp, release = moments(action[:, 5], FPS)
+    return Demo(Path("x"), FPS, action, action, grasp, release, tool(action[grasp])[:2, 3], box)
 
 
 def test_moments():
@@ -50,6 +51,16 @@ def test_grasp_moves_and_the_rest_stays(shift):
     assert np.array_equal(out[:, 5], d.action[:, 5])
     height = [tool(q)[2, 3] - tool(p)[2, 3] for p, q in zip(d.action, out, strict=True)]
     assert max(map(abs, height)) < 1e-3  # 어디서도 원래 시연보다 낮아지지 않는다
+
+
+def test_box_moves_the_drop_only():
+    d = make_demo(box=np.array([0.45, 0.0]))
+    out = warp(d, d.spot, LIMITS, np.array([0.45, 0.08]))
+    assert np.abs(out[: d.grasp] - d.action[: d.grasp]).max() < 1e-6
+    moved = tool(out[d.release])[:2, 3] - tool(d.action[d.release])[:2, 3]
+    assert np.abs(moved - (0, 0.08)).max() < 1e-3
+    assert np.abs(out[-1] - d.action[-1]).max() < 1e-6
+    assert np.abs(np.diff(out - d.action, axis=0)).max() < 2
 
 
 def test_too_far():

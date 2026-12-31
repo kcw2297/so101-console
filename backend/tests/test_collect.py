@@ -21,10 +21,14 @@ class World:
     """바닥의 휴지 하나. 그리퍼가 그 자리에서 닫히면 따라오고, 열리면 떨어진다."""
 
     def __init__(self, driver, spot):
-        self.driver, self.spot, self.held_now = driver, np.array(spot), False
+        self.driver, self.spot, self.box, self.held_now = driver, np.array(spot), np.array([0.45, 0.06]), False
+        self.demo_spot = np.array(spot) - (0.02, 0.03)
 
     def locate(self, jpeg, q):
-        return None if self.spot is None else self.spot
+        return self.demo_spot if jpeg == b"w" else self.spot  # 시연 파일의 화면은 b"w"다
+
+    def locate_box(self, jpeg, q):
+        return np.array([0.45, 0.0]) if jpeg == b"w" else self.box
 
     def held(self, jpeg):
         q = np.array([self.driver.read_position()[n] for n in NAMES])
@@ -86,6 +90,8 @@ def test_collects_a_good_episode(lab):
     assert abs(e["duration"] - len(demo.action) / FPS) < 0.5
     frames = api.get(f"/api/episodes/{e['id']}/frames").json()
     assert np.hypot(*(tool(np.array(frames["state"][demo.grasp]))[:2, 3] - world.spot)) < 0.01
+    dropped = tool(np.array(frames["state"][demo.release]))[:2, 3] - tool(demo.state[demo.release])[:2, 3]
+    assert np.hypot(*(dropped - (0, 0.06))) < 0.01  # 상자가 옮겨진 만큼 옮겨 놓는다
     # 스스로 만든 것은 다시 본보기로 쓰지 않는다
     assert api.get("/api/collect?dataset_id=1").json() == {
         "demos": 2, "counts": {"자동 시연": {"good": 1, "all": 1}, "모델 실행": {"good": 0, "all": 0}}}
@@ -135,5 +141,6 @@ def test_skips_a_demo_with_a_second_try(tmp_path):
     twice = demo.action.copy()
     twice[70:85, 5] = 5  # 한 번 헛집은 시연
     for i, a in enumerate((demo.action, twice)):
-        write_episode(tmp_path / f"{i}.parquet", i, FPS, a.tolist(), a.tolist())
-    assert [d.path.stem for d in load_demos([tmp_path / "0.parquet", tmp_path / "1.parquet"], FPS)] == ["0"]
+        write_episode(tmp_path / f"{i}.parquet", i, FPS, a.tolist(), a.tolist(), {"wrist": [b"w"] * len(a)})
+    eyes = World(None, demo.spot)
+    assert [d.path.stem for d in load_demos([tmp_path / "0.parquet", tmp_path / "1.parquet"], FPS, eyes)] == ["0"]

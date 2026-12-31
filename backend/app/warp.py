@@ -1,9 +1,9 @@
 """시연 하나를 물건이 놓인 자리에 맞게 바꾼다. 새 시연을 사람 손 없이 만드는 방법이다.
 
-사람이 보여 준 동작의 모양은 그대로 두고, 집는 순간의 그리퍼만 새 자리로 옮긴다. 떠날 때의 자세와
-내려놓는 자리는 원래와 같으므로, 그 사이를 부드럽게 이어 준다.
+사람이 보여 준 동작의 모양은 그대로 두고, 집는 순간의 그리퍼만 새 자리로 옮긴다. 상자도
+옮겨졌으면 내려놓는 순간도 옮기고, 그 사이는 부드럽게 이어 준다.
 
-    출발 ──(점점 옮김)──▶ 집기 직전 ══(다 옮긴 채로)══▶ 집음 ──(점점 되돌림)──▶ 놓기
+    출발 ──(점점 옮김)──▶ 집기 직전 ══(다 옮긴 채로)══▶ 집음 ──▶ 상자 위에서 놓기 ──▶ 접기
 """
 
 from dataclasses import dataclass
@@ -33,11 +33,8 @@ class Demo:
     action: np.ndarray
     grasp: int  # 그리퍼를 다 오므린 프레임
     release: int  # 다시 벌리기 시작한 프레임
-
-    @property
-    def spot(self) -> np.ndarray:
-        """시연에서 물건을 집은 자리(로봇 기준 x, y)."""
-        return tool(self.state[self.grasp])[:2, 3]
+    spot: np.ndarray  # 첫 화면에서 본 물건 자리(로봇 기준 x, y). 사람은 끌어와 집기도 해서 그리퍼 자리와 다르다.
+    box: np.ndarray | None = None  # 첫 화면에서 본 상자 자리
 
 
 def moments(gripper: np.ndarray, fps: int) -> tuple[int, int]:
@@ -65,29 +62,46 @@ def _smooth(x: np.ndarray) -> np.ndarray:
     return x * x * (3 - 2 * x)
 
 
-def weights(demo: Demo) -> np.ndarray:
-    """프레임마다 새 자리로 얼마나 옮길지 (0~1)."""
-    t = np.arange(len(demo.action))
+def _paths(demo: Demo) -> tuple[np.ndarray, np.ndarray]:
+    """프레임마다 물건 자리와 상자 자리의 차이를 얼마나 따를지 (0~1). 집을 때는 물건, 놓을 때는 상자를 따른다."""
+    n, sec = len(demo.action), demo.fps
+    t = np.arange(n)
     # 접힌 팔을 펴기 시작한 뒤에 옮긴다. 접힌 채로 돌면 물건을 칠 수 있다.
-    away = np.abs(demo.action[:, 1:4] - demo.action[0, 1:4]).max(axis=1) > 10
-    leave = int(np.argmax(away)) if away.any() else 0
-    ready = max(leave + 1, demo.grasp - int(SETTLE_SEC * demo.fps))
-    lifted = min(demo.release - 1, demo.grasp + int(LIFT_SEC * demo.fps))
-    return np.minimum(_smooth((t - leave) / (ready - leave)), 1 - _smooth((t - lifted) / (demo.release - lifted)))
+    away = np.flatnonzero(np.abs(demo.action[:, 1:4] - demo.action[0, 1:4]).max(axis=1) > 10)
+    leave, home = (int(away[0]), int(away[-1])) if len(away) else (0, n - 1)
+    ready = max(leave + 1, demo.grasp - int(SETTLE_SEC * sec))
+    lifted = min(demo.release - 2, demo.grasp + int(LIFT_SEC * sec))
+    over = max(lifted + 1, demo.release - int(LIFT_SEC * sec))
+    done = min(n - 1, demo.release + int(SETTLE_SEC * sec))
+    carry = _smooth((t - lifted) / (over - lifted))
+    grasp = np.minimum(_smooth((t - leave) / (ready - leave)), 1 - carry)
+    return grasp, np.minimum(carry, 1 - _smooth((t - done) / max(home - done, 1)))
 
 
-def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], margin: float = 2.0) -> np.ndarray:
-    """물건을 spot에서 집도록 바꾼 동작. 닿지 않거나 관절 범위를 벗어나면 TooFar."""
-    r0, a0 = polar(demo.spot)
-    r1, a1 = polar(spot)
-    reach, turn = r1 - r0, a1 - a0
-    if abs(reach) > MAX_REACH or abs(turn) > MAX_TURN:
-        raise TooFar("휴지가 시연한 자리에서 너무 멀어요.")
+def _shift(at: np.ndarray, by: np.ndarray) -> tuple[float, float]:
+    """at에 있던 그리퍼를 by만큼 옮기려면 받침을 몇 도 돌리고 얼마나 더 뻗어야 하는지."""
+    r0, a0 = polar(at)
+    r1, a1 = polar(at + by)
+    if abs(r1 - r0) > MAX_REACH or abs(a1 - a0) > MAX_TURN:
+        raise TooFar("휴지나 상자가 시연한 자리에서 너무 멀어요.")
+    return a1 - a0, r1 - r0
+
+
+def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], box: np.ndarray | None = None,
+         margin: float = 2.0) -> np.ndarray:
+    """물건을 spot에서 집어 box에 놓도록 바꾼 동작. 닿지 않거나 관절 범위를 벗어나면 TooFar.
+
+    spot과 box는 시연 때와 같은 방법으로 본 자리다. 둘의 차이만 쓰므로 카메라 보정이 조금 틀려도 서로 지워진다.
+    """
+    pick = _shift(tool(demo.state[demo.grasp])[:2, 3], np.asarray(spot) - demo.spot)
+    drop = (0.0, 0.0)
+    if box is not None and demo.box is not None:
+        drop = _shift(tool(demo.state[demo.release])[:2, 3], np.asarray(box) - demo.box)
     out = demo.action.astype(float)
-    for i, w in enumerate(weights(demo)):
-        if w <= 0:
+    for i, (g, d) in enumerate(zip(*_paths(demo), strict=True)):
+        if g <= 0 and d <= 0:
             continue
-        q = move(demo.action[i], w * turn, w * reach)
+        q = move(demo.action[i], g * pick[0] + d * drop[0], g * pick[1] + d * drop[1])
         if q is None:
             raise TooFar("팔이 닿지 않는 자리예요.")
         out[i] = q
@@ -102,12 +116,13 @@ def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], m
     return out
 
 
-def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, float]]) -> tuple[int, np.ndarray]:
+def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, float]],
+            box: np.ndarray | None = None) -> tuple[int, np.ndarray]:
     """새 자리와 가장 가까운 시연을 골라 옮긴다. (시연 번호, 동작)"""
     error = TooFar("쓸 수 있는 시연이 없어요.")
     for i in sorted(range(len(demos)), key=lambda i: np.hypot(*(demos[i].spot - spot))):
         try:
-            return i, warp(demos[i], spot, limits)
+            return i, warp(demos[i], spot, limits, box)
         except TooFar as e:
             error = e
     raise error

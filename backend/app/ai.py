@@ -196,7 +196,7 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
             raise HTTPException(404, "데이터셋을 찾을 수 없어요.")
         paths = [queue.data_dir / e.path for e in d.episodes
                  if e.grade != "BAD" and not {AUTO, TRIAL} & set(e.tags)]
-        return d, load_demos([p for p in paths if p.exists() and "wrist" in cameras(p)], d.fps)
+        return d, load_demos([p for p in paths if p.exists() and "wrist" in cameras(p)], d.fps, eyes)
 
     @r.get("/collect")
     def collect_info(dataset_id: int, s: Db):

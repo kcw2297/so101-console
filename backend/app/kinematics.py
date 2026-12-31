@@ -75,7 +75,7 @@ def move(q: np.ndarray, turn: float, reach: float, lift: float = 0.0) -> np.ndar
         for _ in range(40):
             now = _plane(out)
             err = want - now
-            if np.hypot(err[0], err[1]) < 2e-4 and abs(err[2]) < 2e-3:
+            if np.hypot(err[0], err[1]) < 2e-5 and abs(err[2]) < 2e-4:
                 break
             jac = np.empty((3, 3))
             for k, i in enumerate(idx):
