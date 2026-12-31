@@ -10,6 +10,7 @@ function usePicture(path: string, everyMs: number | null) {
   const wanted = useRef(path);
   const busy = useRef(false);
   const alive = useRef(true);
+  const retryAt = useRef(0); // 코드가 없거나 연결이 끊겼을 때 쉬지 않고 다시 묻지 않게
 
   const load = useRef(async () => {
     if (busy.current) return;
@@ -24,6 +25,7 @@ function usePicture(path: string, everyMs: number | null) {
       next = { url: null, error: "연결 끊김" };
     }
     busy.current = false;
+    retryAt.current = next.error ? Date.now() + 2000 : 0;
     if (!alive.current) return void (next.url && URL.revokeObjectURL(next.url));
     setPicture((old) => {
       if (old.url) URL.revokeObjectURL(old.url);
@@ -38,7 +40,7 @@ function usePicture(path: string, everyMs: number | null) {
   }, [path]);
   useEffect(() => {
     if (!everyMs) return;
-    const timer = setInterval(() => { if (!document.hidden) load.current(); }, everyMs);
+    const timer = setInterval(() => { if (!document.hidden && Date.now() >= retryAt.current) load.current(); }, everyMs);
     return () => clearInterval(timer);
   }, [everyMs]);
   useEffect(() => {
