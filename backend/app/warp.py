@@ -37,6 +37,8 @@ class Demo:
     box: np.ndarray | None = None  # 첫 화면에서 본 상자 자리
     hover: int = 0  # 내려가기 직전, 물건이 잘 보이던 프레임
     near: np.ndarray | None = None  # 그때 본 물건 자리
+    low: int | None = None  # 닫기 직전, 물건이 보이던 프레임
+    low_near: np.ndarray | None = None  # 그때 본 물건 자리
 
 
 def moments(gripper: np.ndarray, fps: int) -> tuple[int, int]:
@@ -120,9 +122,18 @@ def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], b
 
 def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, float]],
             box: np.ndarray | None = None) -> tuple[int, np.ndarray]:
-    """새 자리와 가장 가까운 시연을 골라 옮긴다. (시연 번호, 동작)"""
+    """새 자리로 옮길 시연을 골라 옮긴다. (시연 번호, 동작)
+
+    휴지는 다룰수록 납작해져서, 낮게 집은 시연부터 쓴다. 높이가 같으면 덜 뻗어도 되는 시연을 쓴다.
+    """
     error = TooFar("쓸 수 있는 시연이 없어요.")
-    for i in sorted(range(len(demos)), key=lambda i: np.hypot(*(demos[i].spot - spot))):
+
+    def cost(i: int) -> tuple[float, float]:
+        d = demos[i]
+        seen = d.spot if d.low_near is None else d.low_near
+        return round(float(tool(d.state[d.grasp])[2, 3]), 2), abs(polar(spot)[0] - polar(seen)[0])
+
+    for i in sorted(range(len(demos)), key=cost):
         try:
             return i, warp(demos[i], spot, limits, box)
         except TooFar as e:

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from test_real_data import A, FakeCameras, wait
 from test_warp import FPS, make_demo
 
-from app.collect import INTO_BOX, Judge, load_demos
+from app.collect import DEEPER, INTO_BOX, Judge, load_demos
 from app.config import Settings
 from app.db import Dataset, Episode, make_engine
 from app.joints import NAMES
@@ -89,7 +89,7 @@ def test_collects_a_good_episode(lab):
     assert (e["grade"], e["tags"], e["instruction"]) == ("GOOD", ["자동 시연"], "휴지를 상자에"), e
     assert abs(e["duration"] - len(demo.action) / FPS) < 0.5
     frames = api.get(f"/api/episodes/{e['id']}/frames").json()
-    assert np.hypot(*(tool(np.array(frames["state"][demo.grasp]))[:2, 3] - world.spot)) < 0.01
+    assert np.hypot(*(tool(np.array(frames["state"][demo.grasp]))[:2, 3] - world.spot - DEEPER)) < 0.01
     dropped = tool(np.array(frames["state"][demo.release]))[:2, 3] - tool(demo.state[demo.release])[:2, 3]
     assert np.hypot(*(dropped - (0, 0.03) - INTO_BOX)) < 0.01  # 상자가 옮겨진 만큼 옮겨 놓는다
     # 스스로 만든 것은 다시 본보기로 쓰지 않는다
@@ -139,7 +139,8 @@ def test_looks_again_from_above(lab):
     world.locate = locate
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
-    assert [x["text"] for x in run["log"] if "다르게" in x["text"]] == ["3.0cm 다르게 보여요", "0.0cm 다르게 보여요"], run
+    assert [x["text"] for x in run["log"] if "다르게" in x["text"]] == [
+        "3.0cm 다르게 보여요", "0.0cm 다르게 보여요", "가까이에서 0.0cm 다르게 보여요"], run
     assert "상자 위에서 놓았어요" in run["log"][-1]["text"]
 
 
