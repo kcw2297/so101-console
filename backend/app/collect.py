@@ -5,6 +5,7 @@
 """
 
 from collections.abc import Callable, Generator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
@@ -184,10 +185,7 @@ class CollectTask(Task):
             box = (yield from self._find(driver, self.eyes.locate_box, "상자")) + INTO_BOX
             yield from self._one_by_one(driver, self.start, tuple(reversed(SEE_BOX)))
         self.spot = spot
-        try:
-            index, path = nearest(self.demos, spot, driver.limits(), box)
-        except TooFar as e:
-            raise TaskFailed(str(e)) from e
+        index, path = yield from self._plan(driver, spot, box)
         if not self.policy:
             index, path = yield from self._scout(driver, spot, box, index, path)
         demo = self.demos[index]
@@ -214,6 +212,18 @@ class CollectTask(Task):
         until = self.elapsed + seconds
         while self.elapsed < until:
             yield
+
+    def _plan(self, driver: RobotDriver, spot: np.ndarray,
+              box: np.ndarray | None) -> Generator[None, None, tuple[int, np.ndarray]]:
+        """경로 계산은 1초 넘게 걸리기도 해서 따로 돌린다. 그동안에도 제어 루프는 멈추지 않는다."""
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(nearest, self.demos, spot, driver.limits(), box)
+            while not job.done():
+                yield
+        try:
+            return job.result()
+        except TooFar as e:
+            raise TaskFailed(str(e)) from e
 
     def _find(self, driver: RobotDriver, look: Callable[[bytes, np.ndarray], np.ndarray | None],
               what: str) -> Generator[None, None, np.ndarray]:
@@ -252,10 +262,7 @@ class CollectTask(Task):
             if moved < CLOSE_ENOUGH:
                 return index, path
             self.spot = spot
-            try:
-                index, path = nearest(self.demos, spot, driver.limits(), box)
-            except TooFar as e:
-                raise TaskFailed(str(e)) from e
+            index, path = yield from self._plan(driver, spot, box)
         raise TaskFailed("휴지 자리가 볼 때마다 달라서 집으러 가지 않았어요.")
 
     def _watch(self, driver: RobotDriver, moving: Iterator[None]) -> Iterator[None]:
