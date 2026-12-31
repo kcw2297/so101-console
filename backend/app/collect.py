@@ -216,10 +216,11 @@ class CollectTask(Task):
     def _plan(self, driver: RobotDriver, spot: np.ndarray,
               box: np.ndarray | None) -> Generator[None, None, tuple[int, np.ndarray]]:
         """경로 계산은 1초 넘게 걸리기도 해서 따로 돌린다. 그동안에도 제어 루프는 멈추지 않는다."""
-        with ThreadPoolExecutor(1) as pool:
-            job = pool.submit(nearest, self.demos, spot, driver.limits(), box)
-            while not job.done():
-                yield
+        pool = ThreadPoolExecutor(1)
+        job = pool.submit(nearest, self.demos, spot, driver.limits(), box)
+        pool.shutdown(wait=False)  # 정지를 눌렀을 때 계산이 끝나기를 기다리지 않는다
+        while not job.done():
+            yield
         try:
             return job.result()
         except TooFar as e:
