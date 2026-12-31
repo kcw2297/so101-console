@@ -1,6 +1,8 @@
 from pathlib import Path
+from typing import Annotated
+from urllib.parse import unquote
 
-from pydantic import Field
+from pydantic import AfterValidator, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,7 +22,8 @@ class Settings(BaseSettings):
     # 인터넷에 공개할 때 정한다. 보기는 누구나, 로봇 조작과 데이터 변경은 이 코드를 아는 사람만.
     access_code: str | None = Field(None, min_length=12)
     # 모든 화면 위에 보여 줄 안내 문구. 예: 개인 학습 프로젝트라는 설명
-    notice: str | None = None
+    # CloudFormation은 한글을 물음표로 바꾸므로, URL 인코딩한 값도 받는다.
+    notice: Annotated[str, AfterValidator(unquote)] | None = None
     # 처음 켤 때 예시 데이터셋, 학습, 에이전트를 만들어 둔다.
     seed_demo: bool = False
 

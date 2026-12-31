@@ -1,4 +1,5 @@
 import time
+from urllib.parse import quote
 
 import pyarrow.parquet as pq
 import pytest
@@ -149,6 +150,7 @@ def test_pose_rejected_during_teleop():
 
 
 def test_notice_is_optional(tmp_path):
-    for notice in (None, "개인 학습 프로젝트"):
-        with TestClient(create_app(Settings(data_dir=tmp_path, notice=notice))) as c:
-            assert c.get("/api/robot").json()["notice"] == notice
+    text = "개인 학습 프로젝트"
+    for given, shown in ((None, None), (text, text), (quote(text), text)):
+        with TestClient(create_app(Settings(data_dir=tmp_path, notice=given))) as c:
+            assert c.get("/api/robot").json()["notice"] == shown
