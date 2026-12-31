@@ -1,5 +1,7 @@
 """자동 수집: 휴지를 찾아 시연을 옮겨 실행하고, 판정해서 저장한다. 휴지와 카메라는 가짜다."""
 
+import re
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -7,17 +9,22 @@ from sqlalchemy.orm import Session
 from test_real_data import A, FakeCameras, wait
 from test_warp import FPS, make_demo
 
-from app.collect import DEEPER, INTO_BOX, PICK_BELOW, Judge, load_demos
+from app.collect import FOLLOW, INTO_BOX, LOOKS, PICK_BELOW, SETTLED, Judge, load_demos, remaining
 from app.config import Settings
 from app.db import Dataset, Episode, make_engine
 from app.joints import NAMES
-from app.kinematics import polar, tool
+from app.kinematics import tool
 from app.main import create_app
 from app.robot import SimDriver
 from app.storage import write_episode
-from app.warp import MOUTH, SQUEEZE_SEC, TWIST_SEC
+from app.warp import LEVEL_ROLL, SQUEEZE_SEC, TWIST_SEC, mouth
 
 ADDED = int(TWIST_SEC * FPS) + int(SQUEEZE_SEC * FPS)  # 손목을 돌리고 꽉 쥐느라 늘어난 프레임
+
+
+def between(q):
+    """손목을 돌려 휴지를 두 손가락 사이에 둔 자세인지."""
+    return abs(q[4] - LEVEL_ROLL) < 5
 
 
 class World:
@@ -26,13 +33,13 @@ class World:
     def __init__(self, driver, spot):
         self.driver, self.spot, self.box, self.held_now = driver, np.array(spot), np.array([0.45, 0.03]), False
         self.demo_spot = np.array(spot) - (0.02, 0.03)
-        self.glare = np.zeros(2)
 
     def locate(self, jpeg, q):
         return self.demo_spot if jpeg == b"w" else self.spot  # 시연 파일의 화면은 b"w"다
 
-    def core(self, jpeg, q):
-        return self.spot + self.glare  # 비친 빛이 섞인 테두리의 가운데와 다를 수 있다
+    def outline(self, jpeg, q):
+        # 실제로 잰 만큼, 본 자리가 집게를 따라 움직인다
+        return self.spot + (FOLLOW * (mouth(q) - self.spot) if between(q) else 0), 0.001
 
     def locate_box(self, jpeg, q):
         return np.array([0.45, 0.0]) if jpeg == b"w" else self.box
@@ -41,7 +48,7 @@ class World:
         q = np.array([self.driver.read_position()[n] for n in NAMES])
         if q[5] > 25:
             self.held_now = False
-        elif self.spot is not None and np.hypot(*(tool(q)[:2, 3] - self.spot)) < 0.02 and tool(q)[2, 3] < 0.06:
+        elif self.spot is not None and np.hypot(*(mouth(q) - self.spot)) < 0.02 and tool(q)[2, 3] < 0.06:
             self.held_now = True
         return self.held_now
 
@@ -71,7 +78,8 @@ def lab(tmp_path, monkeypatch):
     start = dict(zip(NAMES, map(float, demo.action[0]), strict=True))
     driver._pos, driver._target = dict(start), dict(start)
     world = World(driver, demo.spot + (0.02, 0.03))
-    app = create_app(Settings(data_dir=tmp_path), driver=driver, cameras=FakeCameras(), eyes=world)
+    cfg = Settings(data_dir=tmp_path, control_lease_sec=600)
+    app = create_app(cfg, driver=driver, cameras=FakeCameras(), eyes=world)
     robot = app.state.robot
     tick = robot.tick  # 한 번에 네 주기씩
     robot.tick = lambda dt: [tick(1 / 60) for _ in range(4)] and None
@@ -96,7 +104,7 @@ def test_collects_a_good_episode(lab):
     assert (e["grade"], e["tags"], e["instruction"]) == ("GOOD", ["자동 시연"], "휴지를 상자에"), e
     assert abs(e["duration"] - (len(demo.action) + ADDED) / FPS) < 0.5
     frames = api.get(f"/api/episodes/{e['id']}/frames").json()
-    assert np.hypot(*(tool(np.array(frames["state"][demo.grasp + ADDED - 6]))[:2, 3] - world.spot)) < DEEPER + 0.005
+    assert np.hypot(*(mouth(np.array(frames["state"][demo.grasp + ADDED - 6])) - world.spot)) < 0.003
     dropped = tool(np.array(frames["state"][demo.release + ADDED]))[:2, 3] - tool(demo.state[demo.release])[:2, 3]
     assert np.hypot(*(dropped - (0, 0.03) - INTO_BOX)) < 0.01  # 상자가 옮겨진 만큼 옮겨 놓는다
     # 스스로 만든 것은 다시 본보기로 쓰지 않는다
@@ -147,8 +155,7 @@ def test_looks_again_from_above(lab):
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
     assert [x["text"] for x in run["log"] if "다르게" in x["text"]] == [
-        "휴지 위에서 3.0cm 다르게 보여요", "휴지 위에서 0.0cm 다르게 보여요", "집기 직전 높이에서 0.0cm 다르게 보여요",
-        "두 손가락 사이에서 0mm 다르게 보여요"], run
+        "휴지 위에서 3.0cm 다르게 보여요", "휴지 위에서 0.0cm 다르게 보여요", "집기 직전 높이에서 0.0cm 다르게 보여요"], run
     assert "상자 위에서 놓았어요" in run["log"][-1]["text"]
 
 
@@ -169,19 +176,88 @@ def test_looks_around_for_it(lab):
     assert "상자 위에서 놓았어요" in run["log"][-1]["text"], run
 
 
-def test_bright_core_goes_between_the_fingers(lab):
-    """비친 빛이 섞여 테두리의 가운데가 틀려도, 가장 밝은 곳을 두 손가락 사이에 둔다."""
+@pytest.mark.parametrize(("ratio", "within"), [(0.0, SETTLED), (0.67, 0.003)])
+def test_reaches_the_tissue_though_the_seen_spot_follows_the_gripper(lab, ratio, within):
+    """휴지는 그대로인데 본 자리가 집게를 따라 움직여도, 휴지를 두 손가락 사이에 두고 집는다."""
     api, world, demo = lab
-    world.glare = np.array([0.005, 0.008])
-    core = world.spot + world.glare
+    tissue = world.spot + (-0.004, 0.012)  # 위에서 본 자리도 조금 틀렸다
+    world.outline = lambda jpeg, q: (tissue + ratio * (mouth(q) - tissue) if between(q) else world.spot, 0.001)
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
-    assert "두 손가락 사이에서 0mm 다르게 보여요" in [x["text"] for x in run["log"]], run
+    assert "상자 위에서 놓았어요" in run["log"][-1]["text"], run
     e = wait(lambda: [e for e in api.get("/api/datasets/1/episodes").json() if e["index"] == 2])[0]
     q = np.array(api.get(f"/api/episodes/{e['id']}/frames").json()["state"][demo.grasp + ADDED - 6])
-    a = np.radians(polar(tool(q)[:2, 3])[1])
-    at = (core - tool(q)[:2, 3]) @ np.array([[np.cos(a), np.sin(a)], [np.sin(a), -np.cos(a)]])
-    assert np.abs(at - MOUTH).max() < 0.002, run
+    assert np.linalg.norm(mouth(q) - tissue) < within, (mouth(q) - tissue, run)
+
+
+def test_stops_when_it_gets_no_closer(lab):
+    """옮겨 가도 늘 같은 만큼 떨어져 보이면, 집지 않고 이유를 말한다."""
+    api, world, _ = lab
+    world.outline = lambda jpeg, q: (mouth(q) + (0.0, 0.006) if between(q) else world.spot, 0.001)
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert run["status"] == "failed" and "가까워지지 않아서 집으러 가지 않았어요" in run["message"], run
+    assert len(api.get("/api/datasets/1/episodes").json()) == 2  # 아무것도 기록하지 않는다
+
+
+def test_look_only_never_closes_the_gripper(lab):
+    """보기만 할 때는 비율만 재고, 휴지 가까이에서 그리퍼를 닫지 않고, 기록 없이 접는다."""
+    api, world, demo = lab
+    tissue, opened = world.spot.copy(), []
+
+    def outline(jpeg, q):
+        if between(q):
+            opened.append(q[5])
+        return (tissue + np.array([0.3, 0.67]) * (mouth(q) - tissue) if between(q) else world.spot), 0.001
+
+    world.outline = outline
+    assert api.post("/api/collect/start", json={"dataset_id": 1, "look_only": True}).status_code == 204
+    run = finish(api)
+    said = [x["text"] for x in run["log"]]
+    assert run["status"] == "completed" and not world.held_now, run
+    assert min(opened) > 35 and len(opened) == 5 * LOOKS
+    ahead, left = ([float(v) for v in re.findall(r"(-?[\d.]+)mm", x)] for x in said if x.startswith("집게를 "))
+    assert np.allclose(ahead, (10, 3.0, 0), atol=0.4) and np.allclose(left, (10, 0, 6.7), atol=0.4), said
+    assert len(api.get("/api/datasets/1/episodes").json()) == 2
+    now = np.array([world.driver.read_position()[n] for n in NAMES])
+    assert np.abs(now - demo.action[0]).max() < 3
+
+
+@pytest.mark.parametrize("ratio", [0.0, 0.35, 0.67])
+def test_remaining_closes_the_gap(ratio):
+    tissue, aims, seen = np.array([0.26, 0.09]), [np.array([0.25, 0.075])], []
+    for _ in range(4):
+        seen.append(tissue + ratio * (aims[-1] - tissue))
+        left, _ = remaining(aims, seen)
+        aims.append(aims[-1] + left)
+    assert np.linalg.norm(aims[-1] - tissue) < 0.001
+
+
+def test_remaining_is_bounded_when_the_seen_spot_moves_with_the_gripper():
+    aims = [np.array([0.25, 0.08]), np.array([0.25, 0.09])]
+    left, ratio = remaining(aims, [a + (0.0, 0.003) for a in aims])
+    assert ratio.max() <= 0.8 and np.linalg.norm(left) < 0.0151
+
+
+def test_ignores_pictures_of_a_scrap(lab):
+    """다섯 장에 세 장꼴로 휴지의 조각만 보여도, 그 자리로 끌려가지 않는다."""
+    api, world, demo = lab
+    calls, scraps, whole = [], [], world.outline
+
+    def outline(jpeg, q):
+        calls.append(1)
+        if between(q) and len(calls) % 5 < 3:
+            scraps.append(1)
+            return world.spot + (-0.013, 0.013), 0.00006
+        return whole(jpeg, q)
+
+    world.outline = outline
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert len(scraps) > 3 and "상자 위에서 놓았어요" in run["log"][-1]["text"], run
+    e = wait(lambda: [e for e in api.get("/api/datasets/1/episodes").json() if e["index"] == 2])[0]
+    q = np.array(api.get(f"/api/episodes/{e['id']}/frames").json()["state"][demo.grasp + ADDED - 6])
+    assert np.linalg.norm(mouth(q) - world.spot) < 0.003, run
 
 
 def test_needs_to_see_the_box(lab):

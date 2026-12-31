@@ -23,7 +23,9 @@ MAX_TURN = 30.0
 LOWER = 0.018
 # 집기 직전에 손목을 이 각도까지 돌리고 조금 더 낮춘다. 움직이는 손가락이 닫히며 지나가는 높이가 7mm쯤 낮아진다 (도, m)
 LEVEL_ROLL, LEVEL_LOWER = -50.0, 0.002
-MOUTH = (0.007, 0.012)  # 그때 고정된 손가락 끝에서 본 두 손가락 사이의 가운데 (앞, 오른쪽, m)
+# 손목을 돌려 집을 때, 고정된 손가락 끝에서 봐서 휴지 테두리의 가운데가 보여야 하는 자리 (앞, 오른쪽, m).
+# 휴지를 집은 시도 18 한 번에서 구했다.
+MOUTH = (0.007, 0.020)
 TWIST_SEC, SQUEEZE_SEC = 1.0, 0.4  # 돌리는 시간과, 다 쥔 채로 기다리는 시간
 NUDGE = (0.0, 0.01, 0.02)  # 놓을 자리에 닿지 않으면 이만큼 더 안쪽에 놓는다. 그래도 상자 안이다 (m)
 CLOSE_DROP = 10.0  # 그리퍼를 이만큼 닫아야 집으려는 동작으로 본다
@@ -99,8 +101,8 @@ def _shift(at: np.ndarray, by: np.ndarray) -> tuple[float, float]:
     return a1 - a0, r1 - r0
 
 
-def aim(demo: Demo, spot: np.ndarray, view: str = "spot", deeper: float = 0.0) -> tuple[float, float]:
-    """물건이 spot에 있을 때 받침을 몇 도 돌리고 얼마나 더 뻗을지. deeper는 휴지 쪽으로 더 들어가는 거리.
+def aim(demo: Demo, spot: np.ndarray, view: str = "spot") -> tuple[float, float]:
+    """물건이 spot에 있을 때 받침을 몇 도 돌리고 얼마나 더 뻗을지.
 
     받침이 돌면 집게도 같이 돈다. 그래서 물건이 옮겨진 만큼 평행하게 옮기면 물건이 집게의 가운데에서 벗어난다.
     집게에서 본 물건의 앞뒤와 좌우가 시연 때와 같아지는 자리를 찾는다.
@@ -110,16 +112,23 @@ def aim(demo: Demo, spot: np.ndarray, view: str = "spot", deeper: float = 0.0) -
     ahead, side = r1 * np.cos(np.radians(a1 - a0)), r1 * np.sin(np.radians(a1 - a0))
     r, a = polar(spot)
     turn = a - np.degrees(np.arcsin(side / r)) - a0
-    reach = np.sqrt(r * r - side * side) - ahead + deeper
+    reach = np.sqrt(r * r - side * side) - ahead
     if abs(reach) > MAX_REACH or abs(turn) > MAX_TURN:
         raise TooFar("휴지가 시연한 자리에서 너무 멀어요.")
     return float(turn), float(reach)
 
 
-def enclose(demo: Demo, core: np.ndarray) -> tuple[float, float]:
-    """닫히는 두 손가락의 한가운데에 core가 오려면 받침을 몇 도 돌리고 얼마나 더 뻗을지."""
+def mouth(q: np.ndarray) -> np.ndarray:
+    """관절 값이 q일 때 두 손가락 사이(MOUTH)의 바닥 자리."""
+    at = tool(q)[:2, 3]
+    a = np.radians(polar(at)[1])
+    return at + MOUTH[0] * np.array([np.cos(a), np.sin(a)]) + MOUTH[1] * np.array([np.sin(a), -np.cos(a)])
+
+
+def enclose(demo: Demo, spot: np.ndarray) -> tuple[float, float]:
+    """집을 때 spot이 두 손가락 사이(MOUTH)에 오려면 받침을 몇 도 돌리고 얼마나 더 뻗을지."""
     r0, a0 = polar(tool(demo.state[demo.grasp])[:2, 3])
-    r, a = polar(core)
+    r, a = polar(spot)
     side = np.arcsin(MOUTH[1] / r)
     turn, reach = a + np.degrees(side) - a0, r * np.cos(side) - MOUTH[0] - r0
     if abs(reach) > MAX_REACH or abs(turn) > MAX_TURN:

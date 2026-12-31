@@ -62,6 +62,7 @@ class CollectIn(BaseModel):
     job_id: int | None = None  # 없으면 시연을 옮겨서, 있으면 이 모델로 움직인다
     step: int | None = None
     seconds: float = Field(20, ge=5, le=60)
+    look_only: bool = False  # 휴지 둘레에서 보기만 한다. 집거나 기록하지 않는다
 
 
 class PlanIn(BaseModel):
@@ -215,7 +216,7 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
 
     @r.post("/collect/start", status_code=204)
     async def start_collect(body: CollectIn, me: Client):
-        def prepare() -> tuple[CollectTask, Recording]:
+        def prepare() -> tuple[CollectTask, Recording | None]:
             with Session(engine) as s:
                 d, demos = examples(s, body.dataset_id)
                 if not demos:
@@ -225,6 +226,10 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
                 job = s.get(TrainingJob, body.job_id) if body.job_id else None
                 if body.job_id and (not job or job.kind != "act" or body.step is None):
                     raise HTTPException(404, "모델을 찾을 수 없어요.")
+                if body.look_only:
+                    if job:
+                        raise HTTPException(422, "보기만 할 때는 모델을 고를 수 없어요.")
+                    return CollectTask("보기만", robot.cameras, eyes, demos, None, look_only=True), None
                 tag = TRIAL if job else AUTO
                 rec = Recording(d.name, next(e.instruction for e in d.episodes), [tag] + ([job.name] if job else []),
                                 phase="waiting", images={n: [] for n in robot.cameras.names}, auto=True)

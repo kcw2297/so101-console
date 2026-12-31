@@ -33,8 +33,10 @@ def _whiteness(img: np.ndarray, blueness: float = 1.5) -> np.ndarray:
 def find_tissue(bgr: np.ndarray) -> tuple[float, float] | None:
     """바닥에 놓인 휴지의 가운데 픽셀."""
     hull = tissue_outline(bgr)
-    if hull is None:
-        return None
+    return None if hull is None else _middle(hull)
+
+
+def _middle(hull: np.ndarray) -> tuple[float, float]:
     m = cv2.moments(hull)
     return m["m10"] / m["m00"], m["m01"] / m["m00"]
 
@@ -81,27 +83,6 @@ def tissue_outline(bgr: np.ndarray) -> np.ndarray | None:
         if best is not None:
             break
     return best
-
-
-def find_core(bgr: np.ndarray) -> tuple[float, float] | None:
-    """휴지에서 가장 밝은 덩어리의 가운데 픽셀. 테두리 안에는 바로 옆의 비친 빛이 섞이는데, 휴지가 그보다 밝다."""
-    hull = tissue_outline(bgr)
-    if hull is None:
-        return None
-    img = cv2.GaussianBlur(bgr, (7, 7), 0)
-    finger = cv2.dilate(cv2.inRange(cv2.cvtColor(img, cv2.COLOR_BGR2HSV), *PURPLE), np.ones((11, 11), np.uint8))
-    inside = np.zeros(bgr.shape[:2], np.uint8)
-    cv2.fillConvexPoly(inside, hull.astype(np.int32), 1)
-    inside[finger > 0] = 0
-    value = img.max(2)
-    if inside.sum() < 500:
-        return None
-    bright = ((value > np.percentile(value[inside > 0], 97) - 22) & (inside > 0)).astype(np.uint8)
-    n, label, stats, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)))
-    if n < 2:
-        return None
-    ys, xs = np.nonzero(label == 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax()))
-    return float(np.percentile(xs, [5, 95]).mean()), float(np.percentile(ys, [5, 95]).mean())
 
 
 def find_box(bgr: np.ndarray) -> tuple[tuple[float, float], tuple[float, float]] | None:
@@ -175,11 +156,15 @@ class Vision:
         xy = on_floor(pixel, q, TISSUE_Z) if pixel else None
         return xy if xy is not None and 0.15 < xy[0] < 0.45 and abs(xy[1]) < 0.25 else None
 
-    def core(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
-        """휴지에서 가장 밝은 덩어리의 가운데가 놓인 바닥 자리."""
+    def outline(self, jpeg: bytes, q: np.ndarray) -> tuple[np.ndarray, float] | None:
+        """휴지 테두리의 가운데가 놓인 바닥 자리와, 테두리의 바닥 넓이 (m²)."""
         img = self._open(jpeg)
-        pixel = find_core(img) if img is not None else None
-        return on_floor(pixel, q, TISSUE_Z) if pixel else None
+        hull = tissue_outline(img) if img is not None else None
+        at = on_floor(_middle(hull), q, TISSUE_Z) if hull is not None else None
+        if at is None:
+            return None
+        edge = [xy for p in hull if (xy := on_floor((float(p[0]), float(p[1])), q, TISSUE_Z)) is not None]
+        return at, float(cv2.contourArea(np.array(edge, np.float32))) if len(edge) > 2 else 0.0
 
     def locate_box(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
         """상자 앞면 아래 모서리의 가운데. 팔을 뻗으면 잘못 볼 때가 많아 접혀 있을 때만 본다."""
