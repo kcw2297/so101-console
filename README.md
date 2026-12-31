@@ -1,7 +1,7 @@
 # SO-101 Console
 
 로봇팔 SO-101을 조종하고, 시연을 기록해 검수하고, 그 데이터로 모델을 학습해 다시 로봇을 움직여 보는 학습용 웹 콘솔입니다.
-지금은 **가상 로봇**으로 움직이므로 로봇팔이 없어도 처음부터 끝까지 따라 할 수 있습니다.
+**가상 로봇**이 들어 있어 로봇팔이 없어도 처음부터 끝까지 따라 할 수 있고, Jetson에 설치하면 **실제 SO-101**로 같은 일을 합니다.
 
 ![에이전트 화면](docs/agent.png)
 
@@ -46,12 +46,15 @@ flowchart LR
     RT --> T[작업: 추론, 에이전트]
     RT --> D{RobotDriver}
     D --> SIM[SimDriver]
-    D -.다음.-> REAL[LeRobot 드라이버]
+    D --> REAL[HardwareDriver<br/>전용 스레드 50Hz]
+    CAM[카메라 2대<br/>JPEG 그대로] --> RT
     API --> Q[학습 대기열]
     API --> DB[(SQLite)]
   end
   Q -- 별도 프로세스 --> TR[app.train]
   PQ[(에피소드 Parquet)] --> TR --> CK[(체크포인트)] --> T
+  PQ -- "LeRobot v3" --> HF[(Hugging Face)] <--> GPU[RunPod<br/>ACT 학습]
+  HF --> CK
   API --> PQ
   UI -- "HTTP: 명령" --> API
   API -- "WebSocket: 상태 20Hz" --> UI
@@ -62,6 +65,10 @@ flowchart LR
 | 제어 권한 | `runtime.py` `claim`, `_expire_owner` | 조작하던 사람의 연결이 끊기면 로봇은 어떻게 되나? |
 | 텔레오퍼레이션 | `runtime.py` `tick` | 화면(20Hz), 제어(60Hz), 기록(30fps) 주기는 왜 다른가? |
 | 가상과 실제 로봇 | `robot.py` `RobotDriver` | 둘을 같은 코드로 다루려면 어디를 나눠야 하나? |
+| 실제 팔의 안전 | `hardware.py` | 힘을 켜는 순간 팔이 튀지 않게 하려면 무엇을 먼저 해야 하나? |
+| 카메라 | `cameras.py` | 화면을 풀지 않고 저장하면 무엇이 좋아지나? |
+| GPU 빌려 쓰기 | `act_training.py`, `pod_train.py` | 콘솔이 꺼진 사이에도 비용이 새지 않게 하려면? |
+| ACT 추론 | `act.py`, `act_worker.py` | 추론이 50ms 걸려도 로봇이 멈칫하지 않게 하려면? |
 | 에피소드 저장 | `storage.py`, `main.py` `persist` | 저장이 실패하면 방금 한 시연은 사라지나? |
 | 학습 대기열 | `training.py` | 학습이 무거워도 로봇 제어가 밀리지 않게 하려면? |
 | 모방 학습 | `policy.py`, `train.py` | 왜 한 프레임이 아니라 1초치 동작을 한꺼번에 예측하나? |
@@ -72,7 +79,43 @@ flowchart LR
 
 ## 학습 모델에 대해
 
-numpy로 순전파와 역전파를 직접 적은 작은 신경망입니다. 최근 1.2초의 관절 상태를 보고 다음 1초의 목표를 한 번에 예측합니다. 동작 묶음으로 예측하는 점은 ACT와 같지만, **카메라와 지시문은 쓰지 않으므로** 물건이 다른 곳에 있으면 따라가지 못합니다. ACT나 VLA를 쓰려면 GPU와 LeRobot 학습으로 바꿔야 하고, 바꿀 곳은 `train.py`와 `policy.py`입니다.
+| | 작은 모델 | ACT |
+| --- | --- | --- |
+| 보는 것 | 최근 1.2초의 관절 상태 | 카메라 화면과 지금 관절 상태 |
+| 한 번에 예측 | 1초 | 100프레임 (약 3.3초) |
+| 학습하는 곳 | 콘솔이 켜진 서버 | RunPod GPU |
+| 코드 | numpy로 순전파와 역전파를 직접 적음 | LeRobot |
+
+작은 모델은 카메라를 보지 않아 물건이 다른 곳에 있으면 따라가지 못합니다. 구조를 배우고 가상 로봇으로 전체 흐름을 해 보기 위한 것입니다.
+
+## 실제 SO-101 연결하기 (Jetson)
+
+무거운 학습은 밖으로 보내고, 로봇 옆에서 꼭 해야 하는 일만 Jetson에 남깁니다.
+
+| 하는 일 | 어디서 | Jetson을 아끼는 방법 |
+| --- | --- | --- |
+| 제어 | Jetson, 전용 스레드 | 화면이나 저장이 느려져도 밀리지 않게 따로 돈다 |
+| 카메라 | Jetson | USB 카메라의 JPEG를 풀지 않고 저장하고 전달한다 |
+| LeRobot 변환 | Jetson, 별도 프로세스 | 기록할 때가 아니라 학습을 추가할 때 한다 |
+| ACT 학습 | RunPod | 끝나면 서버를 지운다 |
+| ACT 추론 | Jetson GPU, 별도 프로세스 | 실행할 때만 메모리에 올린다 |
+
+LeRobot으로 두 팔을 캘리브레이션해 두었고, `/dev/so101_follower`, `/dev/so101_leader`, `/dev/cam_top`, `/dev/cam_wrist`로 장치 이름을 고정해 둔 상태에서 시작합니다.
+
+```bash
+deploy/jetson.sh          # 설치하고 켜기. 새 버전으로 바꿀 때도 같다
+deploy/jetson.sh key      # ACT를 학습하려면: RunPod API 키 넣기
+```
+
+**안전 규칙** (`hardware.py`, 시험은 `tests/test_hardware.py`)
+- 콘솔을 켜도 힘은 들어오지 않습니다. 화면에서 `힘 켜기`를 누른 사람이 있어야 하고, 그 순간의 자세로 버팁니다.
+- 속도와 범위를 늘 제한하고, 관절이 목표를 따라가지 못하면 그 자리에 멈춥니다.
+- 힘을 끄거나 콘솔을 끄면 처음 자세로 천천히 돌아간 뒤에 힘을 뺍니다.
+- 소프트웨어의 안전장치입니다. 움직이는 동안에는 전원을 끌 수 있는 사람이 팔 옆에 있어야 합니다.
+
+**ACT 학습과 비용:** `학습`에서 ACT와 GPU를 고르면 시간당 가격과 최대 비용을 보여 주고, 확인한 뒤에만 빌립니다. 학습이 끝나거나 실패하면 콘솔이 서버를 지웁니다. 콘솔이 꺼져 있어도 학습이 끝나면 서버가 스스로 지워지고, 늦어도 시간 제한에는 멈춥니다. 데이터셋과 모델은 자기 Hugging Face 계정의 **비공개** 저장소로 오가고, Hugging Face 토큰이 학습 서버에 전달됩니다.
+
+이미 LeRobot으로 녹화한 데이터셋은 콘솔로 가져올 수 있습니다: `python -m app.lerobot_io import <폴더>`
 
 ## AWS에 올리기
 
@@ -97,11 +140,15 @@ Elastic Beanstalk 서버 한 대(t4g.small)와 CloudFront를 만듭니다. 서�
 | `CONSOLE_SEED_DEMO` | `false` | 비어 있을 때 예시 만들기 |
 | `CONSOLE_DATA_DIR` | `data` | 에피소드, 체크포인트, SQLite 위치 |
 | `CONSOLE_DATABASE_URL` | SQLite | 다른 DB를 쓸 때의 주소 |
+| `CONSOLE_ROBOT_DRIVER` | `sim` | `real`이면 실제 SO-101. 접속 코드가 꼭 있어야 한다 |
+| `CONSOLE_CAMERAS` | 없음 | `{"top":"/dev/cam_top"}`처럼 이름과 장치. 화면은 접속 코드가 있어야 보인다 |
+| `CONSOLE_RUNPOD_API_KEY` | 없음 | ACT를 RunPod에서 학습할 때 |
+
+그 밖의 로봇 설정(속도, 회전 범위, 포트)은 `config.py`에 있습니다.
 
 ## 아직 안 되는 것
 
-- 실제 로봇과 카메라 연결. `robot.py`에 드라이버를 추가해야 합니다.
-- 에피소드는 열 이름만 LeRobot과 같은 Parquet입니다. LeRobot v3로 바로 학습하려면 변환이 필요합니다.
+- 지시문을 이해하는 모델(VLA) 학습. 지금의 ACT는 지시문을 쓰지 않습니다.
 - 사용자 계정은 없습니다. 접속 코드 하나를 함께 씁니다.
 - 에이전트에서 다른 로봇이나 외부 시스템과 메시지를 주고받는 블록.
 

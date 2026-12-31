@@ -9,24 +9,27 @@ from urllib.parse import unquote
 
 import psutil
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .act_training import ActTrainer
 from .ai import ai_router, save_run
+from .cameras import Cameras
 from .config import Settings
 from .db import Activity, Dataset, Episode, Pose, make_engine
 from .joints import JOINTS, validate_pose
-from .robot import HOME, make_driver
+from .robot import HOME, Refused, RobotDriver, SimDriver
 from .runtime import Conflict, Finished, Recording, RobotRuntime
 from .seed import READY, seed_demo
-from .storage import read_episode, write_episode
+from .storage import read_episode, read_image, write_episode
 from .training import TrainingQueue
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # 학습을 지켜보는 동안 20초마다 찍힌다
 log = logging.getLogger(__name__)
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
@@ -68,12 +71,30 @@ class ReviewIn(BaseModel):
     reason: str | None = Field(None, max_length=500)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def make_driver(cfg: Settings) -> RobotDriver:
+    if cfg.robot_driver == "sim":
+        return SimDriver()
+    from .hardware import HardwareConfig, HardwareDriver
+
+    return HardwareDriver(HardwareConfig(
+        follower_port=cfg.follower_port, leader_port=cfg.leader_port, follower_id=cfg.follower_id,
+        leader_id=cfg.leader_id, pan_limit=cfg.pan_limit, fast=cfg.fast_speed, gripper_gain=cfg.gripper_gain))
+
+
+class PowerIn(BaseModel):
+    on: bool
+    now: bool = False
+
+
+def create_app(settings: Settings | None = None, driver: RobotDriver | None = None,
+               cameras: Cameras | None = None, act: ActTrainer | None = None) -> FastAPI:
     cfg = settings or Settings()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     engine = make_engine(cfg.db_url)
-    robot = RobotRuntime(make_driver(cfg.robot_driver), cfg.record_fps, cfg.control_lease_sec)
+    robot = RobotRuntime(driver or make_driver(cfg), cfg.record_fps, cfg.control_lease_sec,
+                         cameras=cameras or Cameras(cfg.cameras))
     queue = TrainingQueue(engine, cfg.data_dir)
+    act = act or ActTrainer(engine, cfg.data_dir, cfg.runpod_api_key and cfg.runpod_api_key.get_secret_value())
     saving: set[asyncio.Task] = set()  # 참조를 들고 있지 않으면 저장이 끝나기 전에 사라질 수 있다
 
     def on_finished(f: Finished) -> None:
@@ -92,23 +113,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         with Session(engine) as s:
-            if not s.scalar(select(Pose).where(Pose.name == READY)):
+            # 실제 로봇의 준비 자세는 주변에 무엇이 있는지 아는 사람이 직접 저장해야 한다.
+            if robot.driver.kind == "sim" and not s.scalar(select(Pose).where(Pose.name == READY)):
                 s.add(Pose(name=READY, joints=HOME))
                 s.commit()
-        if cfg.seed_demo:
+        if cfg.seed_demo and robot.driver.kind == "sim":
             seed_demo(engine, cfg.data_dir, cfg.record_fps)
+        robot.cameras.open()
+        await asyncio.to_thread(robot.driver.open)
         loops = [asyncio.create_task(robot.run()), asyncio.create_task(queue.run())]
+        act.start()
         yield
+        await robot.shutdown()
+        await act.close()
         for t in loops:
             t.cancel()
         await asyncio.gather(*loops, *saving, return_exceptions=True)
         engine.dispose()
 
-    app = FastAPI(title="SO-101 Console", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="SO-101 Console", version="0.3.0", lifespan=lifespan)
     app.state.robot = robot
 
     @app.exception_handler(Conflict)
-    async def _conflict(_: Request, e: Conflict):
+    @app.exception_handler(Refused)
+    async def _conflict(_: Request, e: Exception):
         return JSONResponse({"detail": str(e)}, status_code=409)
 
     def allowed(request: Request) -> bool:
@@ -145,7 +173,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/robot")
     async def robot_info():
         return {
-            "name": cfg.robot_name, "kind": robot.driver.kind, "fps": cfg.record_fps, "notice": cfg.notice,
+            "name": cfg.robot_name or ("SO-101 (가상)" if robot.driver.kind == "sim" else "SO-101"), "kind": robot.driver.kind, "needs_power": robot.driver.needs_power,
+            "cameras": robot.cameras.names, "fps": cfg.record_fps, "notice": cfg.notice,
             "joints": [{"name": j.name, "label": j.label, "lower": j.lower, "upper": j.upper, "unit": j.unit}
                        for j in JOINTS],
         }
@@ -172,6 +201,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/robot/teleop", status_code=204)
     async def teleop(body: TeleopIn, me: Client):
         robot.set_teleop(me, body.on)
+
+    @app.post("/api/robot/power", status_code=204)
+    async def power(body: PowerIn, me: Client):
+        await robot.set_power(me, body.on, body.now)
+
+    @app.post("/api/robot/recover", status_code=204)
+    async def recover(me: Client):
+        robot.recover(me)
+
+    # ---- 카메라 ----------------------------------------------------
+    def private(request: Request) -> None:
+        """로봇이 있는 방이 보이므로, 조작 상태와 달리 보는 데에도 접속 코드가 필요하다."""
+        if not allowed(request):
+            raise HTTPException(403, "카메라 화면을 보려면 접속 코드가 필요해요.")
+
+    def picture(jpeg: bytes | None) -> Response:
+        if jpeg is None:
+            raise HTTPException(404, "카메라 화면이 없어요.")
+        return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/cameras/{name}", dependencies=[Depends(private)])
+    async def camera(name: str):
+        # 화면이 한 장을 받은 뒤에 다음 장을 달라고 하므로, 느린 연결에서는 저절로 뜸해진다.
+        return picture(robot.cameras.latest(name))
+
+    @app.get("/api/episodes/{episode_id}/images/{name}/{index}", dependencies=[Depends(private)])
+    def episode_image(episode_id: int, name: str, index: int, s: Db):
+        path = cfg.data_dir / get_episode(s, episode_id).path
+        return picture(read_image(path, name, index) if path.exists() else None)
 
     # ---- 저장된 포즈 ------------------------------------------------
     @app.get("/api/poses")
@@ -232,7 +290,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             last = s.scalar(select(func.max(Episode.index)).where(Episode.dataset_id == d.id))
             index = 0 if last is None else last + 1
             rel = f"datasets/{d.name}/episode_{index:06d}.parquet"
-            write_episode(cfg.data_dir / rel, index, d.fps, rec.state, rec.action)
+            write_episode(cfg.data_dir / rel, index, d.fps, rec.state, rec.action, rec.images)
             e = Episode(dataset_id=d.id, index=index, instruction=rec.instruction, tags=rec.tags,
                         frames=len(rec.state), duration=len(rec.state) / d.fps, path=rel)
             s.add(e)
@@ -315,7 +373,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s.commit()
         return episode_out(e)
 
-    app.include_router(ai_router(engine, robot, queue, Db, Client))
+    app.include_router(ai_router(engine, robot, queue, act, Db, Client))
 
     # ---- 상태 ------------------------------------------------------
     @app.get("/api/system")

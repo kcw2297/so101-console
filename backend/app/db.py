@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, Engine, ForeignKey, String, Text, UniqueConstraint, create_engine, event
+from sqlalchemy import JSON, Engine, ForeignKey, String, Text, UniqueConstraint, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -60,6 +60,8 @@ class TrainingJob(Base):
     batch_size: Mapped[int]
     learning_rate: Mapped[float]
     save_every: Mapped[int]
+    kind: Mapped[str] = mapped_column(String(16), default="small", server_default="small")  # small(이 서버) | act(RunPod)
+    remote: Mapped[dict | None] = mapped_column(JSON)  # act일 때: GPU, 시간 제한, 서버 id, 저장소, 지금 단계
     status: Mapped[str] = mapped_column(String(16), default="queued")  # queued | training | completed | stopped | failed
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=now)
@@ -101,6 +103,16 @@ class Activity(Base):
     created_at: Mapped[datetime] = mapped_column(default=now)
 
 
+def _add_columns(engine: Engine) -> None:
+    """예전 버전이 만든 표에 나중에 생긴 열을 더한다. create_all은 이미 있는 표를 건드리지 않는다."""
+    have = {c["name"] for c in inspect(engine).get_columns("training_jobs")}
+    with engine.begin() as c:
+        if "kind" not in have:
+            c.execute(text("ALTER TABLE training_jobs ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT 'small'"))
+        if "remote" not in have:
+            c.execute(text("ALTER TABLE training_jobs ADD COLUMN remote JSON"))
+
+
 def make_engine(url: str) -> Engine:
     engine = create_engine(url, pool_pre_ping=True)
     if engine.dialect.name == "sqlite":
@@ -110,4 +122,5 @@ def make_engine(url: str) -> Engine:
             conn.execute("PRAGMA foreign_keys=ON")
 
     Base.metadata.create_all(engine)
+    _add_columns(engine)
     return engine

@@ -168,7 +168,7 @@ function Editor({ plan, onDirty, onSaved, onDeleted }: { plan: Plan; onDirty: (d
     : problems.length ? "아래 고칠 곳을 고치면 실행할 수 있어요."
     : !mine ? "제어를 시작하면 실행할 수 있어요."
     : live.recording ? "기록을 저장하거나 버린 뒤에 실행할 수 있어요."
-    : live.teleop ? "텔레오퍼레이션을 끄면 실행할 수 있어요." : null;
+    : live.teleop ? "텔레오퍼레이션을 끄면 실행할 수 있어요." : !live.powered ? "위에서 로봇팔의 힘을 켜면 움직일 수 있어요." : null;
 
   return (
     <>

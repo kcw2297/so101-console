@@ -2,6 +2,7 @@ import { Pause, Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useConsole } from "../App";
 import { api, clock, type Dataset, type Episode, type Frames, type Grade, type Pose, useFetch } from "../api";
+import { EpisodeCameras } from "../Cameras";
 import { RobotView } from "../RobotView";
 
 const GRADES: Grade[] = ["GOOD", "UNCERTAIN", "BAD"];
@@ -83,7 +84,7 @@ function Player({ episode }: { episode: Episode }) {
     let raf = 0;
     let last = performance.now();
     const tick = (now: number) => {
-      const dt = ((now - last) / 1000) * speed;
+      const dt = Math.max(0, (now - last) / 1000) * speed; // 첫 프레임의 시각은 재생을 누른 때보다 이를 수 있다
       last = now;
       setT((v) => Math.min(v + dt, end));
       raf = requestAnimationFrame(tick);
@@ -99,6 +100,7 @@ function Player({ episode }: { episode: Episode }) {
   return (
     <div className="stack">
       <RobotView pose={data ? at(data.state) : null} ghost={data ? at(data.action) : null} caption={`에피소드 #${episode.index} 재생`} />
+      {data && <EpisodeCameras episode={episode.id} names={data.cameras} index={i} />}
       <section className="card">
         {error && <p role="alert">{error}</p>}
         <div className="row">

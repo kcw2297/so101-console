@@ -2,15 +2,21 @@ import { useCallback, useEffect, useState } from "react";
 
 export type Pose = Record<string, number>;
 export type JointInfo = { name: string; label: string; lower: number; upper: number; unit: string };
-export type RobotInfo = { name: string; kind: string; fps: number; notice: string | null; joints: JointInfo[] };
+export type RobotInfo = {
+  name: string; kind: string; fps: number; notice: string | null; joints: JointInfo[]; needs_power: boolean; cameras: string[];
+};
 export type SavedPose = { id: number; name: string; joints: Pose };
 export type Telemetry = {
   position: Pose;
   target: Pose;
   temperature: Pose;
   teleop: boolean;
+  /** 리더암에 자세를 맞추고 따라가기 시작했는가 */
+  following: boolean;
+  powered: boolean;
+  arm: { mode?: string; volts?: number | null; leader?: boolean };
   owner: { name: string; mine: boolean } | null;
-  recording: { dataset: string; phase: "recording" | "review" | "saving"; frames: number; seconds: number } | null;
+  recording: { dataset: string; phase: "recording" | "review" | "saving"; frames: number; seconds: number; problem: string | null } | null;
   task: TaskState | null;
   fault: string | null;
 };
@@ -24,8 +30,11 @@ export type JobStatus = "queued" | "training" | "completed" | "stopped" | "faile
 export type Job = {
   id: number; name: string; dataset: string; episodes: number; grades: string[]; steps: number; batch_size: number;
   learning_rate: number; save_every: number; status: JobStatus; error: string | null; checkpoints: number[];
+  kind: "small" | "act";
+  remote: { gpu: string; price: number | null; max_hours: number; model_repo: string | null; phase: string | null } | null;
   created_at: string; started_at: string | null; finished_at: string | null;
 };
+export type Gpu = { id: string; name: string; memory: number; price: number; availability: string };
 export type Metric = { step: number; loss: number; val_loss?: number; elapsed: number };
 export type RunRecord = {
   id: number; title: string; status: "completed" | "stopped" | "failed"; message: string | null; seconds: number;
@@ -40,7 +49,7 @@ export type Episode = {
   id: number; dataset_id: number; index: number; instruction: string; tags: string[]; frames: number;
   duration: number; grade: Grade | null; reason: string | null; created_at: string;
 };
-export type Frames = { joints: string[]; state: number[][]; action: number[][]; timestamp: number[] };
+export type Frames = { joints: string[]; cameras: string[]; state: number[][]; action: number[][]; timestamp: number[] };
 export type System = {
   cpu: number;
   memory: { used: number; total: number };

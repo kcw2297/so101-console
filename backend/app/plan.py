@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from .act import ActPolicy
 from .expr import MAX_LENGTH, Expr, ExprError
 from .joints import NAMES
 from .policy import Policy
@@ -192,7 +193,7 @@ class PlanTask(Task):
     can_pause = True
 
     def __init__(self, title: str, plan_id: int, graph: Graph, poses: dict[int, dict[str, float]],
-                 policies: dict[tuple[int, int], Policy]) -> None:
+                 policies: dict[tuple[int, int], Policy | ActPolicy]) -> None:
         super().__init__(title)
         self.plan_id = plan_id
         self.blocks = {b.id: b.data for b in graph.blocks}
@@ -205,6 +206,10 @@ class PlanTask(Task):
         self.block = self.start_id
         self.waiting = False  # 일시정지를 눌러 블록 사이에서 실제로 멈춰 있는 상태
         self.variables: dict[str, float | bool] = {}
+
+    def close(self) -> None:
+        for p in self.policies.values():
+            p.close()
 
     def snapshot(self) -> dict:
         return {**super().snapshot(), "plan_id": self.plan_id, "block": self.block, "round": self.round,

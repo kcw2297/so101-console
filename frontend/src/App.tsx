@@ -1,6 +1,7 @@
 import { Bot, Clapperboard, Database, GitBranch, Hand, KeyRound, LayoutDashboard, OctagonX, Play, Zap } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { accessCode, api, type RobotInfo, type Telemetry, useFetch, useTelemetry } from "./api";
+import { Power } from "./Power";
 import { Agent } from "./pages/Agent";
 import { Control } from "./pages/Control";
 import { Dashboard } from "./pages/Dashboard";
@@ -84,7 +85,7 @@ export function App() {
   const current = MENU.find((m) => m.path === path) ?? MENU[0];
   const Page = current.page;
   const mine = !!live?.owner?.mine;
-  const moving = live && (live.teleop || live.task || robot.joints.some((j) => Math.abs(live.target[j.name] - live.position[j.name]) > 1));
+  const moving = live && live.powered && (live.teleop || live.task || robot.joints.some((j) => Math.abs(live.target[j.name] - live.position[j.name]) > 1));
 
   return (
     <ConsoleContext.Provider value={{ robot, live, mine, run, claim }}>
@@ -110,7 +111,7 @@ export function App() {
               </div>
             ))}
           </nav>
-          <p className="version">v0.2.0 · 학습용 프로젝트</p>
+          <p className="version">v0.3.0 · 학습용 프로젝트</p>
         </aside>
         <div className="content">
           {robot.notice && <p className="notice">{robot.notice}</p>}
@@ -121,13 +122,19 @@ export function App() {
               {!live ? "연결 끊김 · 다시 연결하는 중" : !live.owner ? "사용 중인 사람 없음" : mine ? "내가 제어 중" : `${live.owner.name} 님이 제어 중`}
             </span>
             {live && !live.owner && <button onClick={claim}>제어 시작</button>}
-            {mine && <button onClick={() => run(() => api("/robot/release", "POST"))}>제어 놓기</button>}
+            <Power />
+            {mine && !(robot.needs_power && live?.powered) && <button onClick={() => run(() => api("/robot/release", "POST"))}>제어 놓기</button>}
             {viewOnly && <button onClick={() => setAsking("code")}><KeyRound size={14} /> 보기 전용 · 접속 코드</button>}
             <button className="stop" disabled={!live} onClick={() => run(() => api("/robot/stop", "POST"))}>
               <OctagonX size={16} /> 정지{moving ? " · 움직이는 중" : ""}
             </button>
           </header>
-          {live?.fault && <div className="banner" role="alert">로봇 제어에 오류가 났어요: {live.fault}</div>}
+          {live?.fault && (
+            <div className="banner" role="alert">
+              <span>{robot.needs_power ? live.fault : `로봇 제어에 오류가 났어요: ${live.fault}`}</span>
+              {mine && <button onClick={() => run(() => api("/robot/recover", "POST"))}>확인했어요, 다시 하기</button>}
+            </div>
+          )}
           <main>
             <h1>{current.label}</h1>
             <Page />

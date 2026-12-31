@@ -4,17 +4,21 @@ import asyncio
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
+from .act import ActPolicy
+from .act_training import PHASES, ActTrainer
 from .db import Activity, Dataset, Episode, Plan, Pose, Run, TrainingJob
 from .plan import Graph, PlanTask, check
 from .policy import Policy
+from .runpod import RunPodError
 from .runtime import Conflict, Finished, RobotRuntime
 from .tasks import PolicyTask
+from .storage import cameras
 from .training import TrainingQueue
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -23,12 +27,23 @@ MIN_SECONDS = 2  # 이보다 짧은 에피소드로는 1초 앞을 배울 수 �
 
 class TrainIn(BaseModel):
     name: Name
+    kind: Literal["small", "act"] = "small"
     dataset_id: int
     grades: list[Literal["GOOD", "UNCERTAIN", "BAD", "NONE"]] = Field(min_length=1, max_length=4)
-    steps: int = Field(3000, ge=100, le=20000)
-    batch_size: int = Field(64, ge=8, le=512)
-    learning_rate: float = Field(1e-3, ge=1e-5, le=1e-1)
-    save_every: int = Field(1000, ge=100, le=20000)
+    steps: int = Field(3000, ge=100, le=200_000)
+    batch_size: int = Field(64, ge=2, le=512)
+    learning_rate: float = Field(1e-3, ge=1e-6, le=1e-1)
+    save_every: int = Field(1000, ge=100, le=200_000)
+    gpu: Annotated[str, StringConstraints(max_length=80)] | None = None  # act일 때 필요
+    max_hours: float = Field(2, ge=0.5, le=12)
+
+    @model_validator(mode="after")
+    def _by_kind(self):
+        if self.kind == "small" and max(self.steps, self.save_every) > 20000:
+            raise ValueError("작은 모델은 20,000 step까지 학습할 수 있어요.")
+        if self.kind == "act" and not self.gpu:
+            raise ValueError("GPU를 골라 주세요.")
+        return self
 
 
 class InferIn(BaseModel):
@@ -60,7 +75,7 @@ def save_run(engine: Engine, f: Finished) -> None:
         s.commit()
 
 
-def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, Db, Client) -> APIRouter:
+def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: ActTrainer, Db, Client) -> APIRouter:
     r = APIRouter(prefix="/api")
 
     def job_out(j: TrainingJob) -> dict:
@@ -69,7 +84,9 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, Db, Cli
         return {
             "id": j.id, "name": j.name, "dataset": j.dataset.name, "episodes": len(j.episode_ids), "grades": j.grades,
             "steps": j.steps, "batch_size": j.batch_size, "learning_rate": j.learning_rate,
-            "save_every": j.save_every, "status": j.status, "error": j.error, "checkpoints": queue.checkpoints(j.id),
+            "save_every": j.save_every, "kind": j.kind,
+            "remote": {**{k: j.remote.get(k) for k in ("gpu", "price", "max_hours", "model_repo")},
+                       "phase": PHASES.get(j.remote.get("phase"))} if j.remote else None, "status": j.status, "error": j.error, "checkpoints": queue.checkpoints(j.id),
             "created_at": iso(j.created_at), "started_at": iso(j.started_at), "finished_at": iso(j.finished_at),
         }
 
@@ -91,7 +108,12 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, Db, Cli
             chosen = [e.id for e in rows if (e.grade or "NONE") in body.grades and e.duration >= MIN_SECONDS]
             if not chosen:
                 raise HTTPException(422, f"고른 등급에 {MIN_SECONDS}초 이상인 에피소드가 없어요.")
-            job = TrainingJob(**body.model_dump(), episode_ids=chosen)
+            if body.kind == "act":
+                paths = [queue.data_dir / p for p in s.scalars(select(Episode.path).where(Episode.id.in_(chosen)))]
+                if not all(p.exists() and cameras(p) for p in paths):
+                    raise HTTPException(422, "ACT는 카메라 화면이 있는 에피소드로만 학습할 수 있어요.")
+            remote = {"gpu": body.gpu, "max_hours": body.max_hours} if body.kind == "act" else None
+            job = TrainingJob(**body.model_dump(exclude={"gpu", "max_hours"}), episode_ids=chosen, remote=remote)
             s.add(job)
             s.add(Activity(message=f"{body.name} 학습 추가"))
             s.commit()
@@ -99,21 +121,46 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, Db, Cli
 
     @r.post("/training", status_code=201)
     async def create_job(body: TrainIn, me: Client):
+        if body.kind == "act" and (reason := await asyncio.to_thread(act.unavailable)):
+            raise Conflict(reason)
         out = await asyncio.to_thread(add_job, body)
-        queue.notify()
+        if body.kind == "act":
+            act.launch(out["id"])
+        else:
+            queue.notify()
         return out
+
+    @r.get("/gpus")
+    async def gpus():
+        """ACT를 학습할 GPU와 시간당 가격(달러). 맡길 수 없으면 이유를 돌려준다."""
+        if reason := await asyncio.to_thread(act.unavailable):
+            return {"reason": reason, "gpus": []}
+        try:
+            return {"reason": None, "gpus": await act.runpod.gpus()}
+        except RunPodError as e:
+            return {"reason": str(e), "gpus": []}
 
     @r.post("/training/{job_id}/stop", status_code=204)
     async def stop_job(job_id: int, me: Client):
-        if not await queue.stop(job_id):
+        if not await act.stop(job_id) and not await queue.stop(job_id):
             raise Conflict("이미 끝난 학습이에요.")
 
     # ---- 추론 ------------------------------------------------------
-    def load_policy(job_id: int, step: int) -> Policy:
+    def load_policy(job_id: int, step: int) -> Policy | ActPolicy:
         path = queue.checkpoint_path(job_id, step)
         if not path.exists():
             raise HTTPException(404, "체크포인트를 찾을 수 없어요.")
-        return Policy(path)
+        try:
+            return ActPolicy(path, robot.cameras) if path.is_dir() else Policy(path)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+
+    def start(me: str, task: PolicyTask | PlanTask) -> None:
+        try:
+            robot.start_task(me, task)
+        except Exception:
+            task.close()
+            raise
 
     @r.post("/inference/start", status_code=204)
     async def start_inference(body: InferIn, me: Client):
@@ -128,8 +175,8 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, Db, Cli
                 return PolicyTask(f"{job.name} · {body.step} step", load_policy(job.id, body.step), body.seconds,
                                   pose.joints if pose else None)
 
-        robot.require_owner(me)
-        robot.start_task(me, await asyncio.to_thread(prepare))
+        robot.require_ready(me)
+        start(me, await asyncio.to_thread(prepare))
 
     @r.get("/runs")
     def runs(s: Db, kind: Literal["policy", "plan"], plan_id: int | None = None):
@@ -203,17 +250,23 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, Db, Cli
     async def run_plan(plan_id: int, me: Client):
         def prepare() -> PlanTask:
             with Session(engine) as s:
-                p = get_plan(s, plan_id)
-                graph = Graph.model_validate(p.graph)
+                plan = get_plan(s, plan_id)
+                graph = Graph.model_validate(plan.graph)
                 if found := problems(s, graph):
                     raise HTTPException(422, f"먼저 고칠 곳이 있어요: {found[0]['message']}")
                 poses = {x.id: x.joints for x in s.scalars(select(Pose))}
-                policies = {(b.data.job_id, b.data.step): load_policy(b.data.job_id, b.data.step)
-                            for b in graph.blocks if b.data.type == "policy"}
-                return PlanTask(p.name, p.id, graph, poses, policies)
+                policies = {}
+                try:
+                    for key in {(b.data.job_id, b.data.step) for b in graph.blocks if b.data.type == "policy"}:
+                        policies[key] = load_policy(*key)
+                except Exception:
+                    for policy in policies.values():
+                        policy.close()
+                    raise
+                return PlanTask(plan.name, plan.id, graph, poses, policies)
 
-        robot.require_owner(me)
-        robot.start_task(me, await asyncio.to_thread(prepare))
+        robot.require_ready(me)
+        start(me, await asyncio.to_thread(prepare))
 
     @r.post("/task/pause", status_code=204)
     async def pause(body: PauseIn, me: Client):

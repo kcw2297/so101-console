@@ -1,7 +1,6 @@
 """로봇 드라이버. 콘솔의 나머지 코드는 RobotDriver만 알고, 실제 로봇인지 가상인지 모른다.
 
-실제 SO-101을 붙일 때는 LeRobot으로 읽고 쓰는 드라이버를 이 인터페이스로 구현해
-make_driver에 추가한다.
+가상 로봇은 이 파일에, 실제 SO-101은 hardware.py에 있다.
 """
 
 import math
@@ -15,8 +14,19 @@ HOME = {
 }
 
 
+REACHED = 1.5  # 목표와의 차이가 이보다 작으면 도착한 것으로 본다
+
+
+class Refused(Exception):
+    """로봇이 지금은 할 수 없는 요청. 이유를 사용자에게 그대로 보여 준다."""
+
+
 class RobotDriver(ABC):
     kind: str
+    needs_power = False  # 움직이기 전에 사람이 모터의 힘을 켜야 하는가
+    powered = True
+    fault: str | None = None
+    move_timeout = 10.0
 
     @abstractmethod
     def step(self, dt: float) -> None:
@@ -29,7 +39,8 @@ class RobotDriver(ABC):
     def read_target(self) -> dict[str, float]: ...
 
     @abstractmethod
-    def set_target(self, target: dict[str, float]) -> None: ...
+    def set_target(self, target: dict[str, float], fast: bool = False) -> None:
+        """fast는 사람이나 모델이 이어서 움직일 때. 아니면 자세 하나로 천천히 간다."""
 
     @abstractmethod
     def read_leader(self, t: float) -> dict[str, float]:
@@ -41,6 +52,41 @@ class RobotDriver(ABC):
     def hold(self) -> None:
         """그 자리에 멈춘다: 목표를 현재 위치로 맞춘다."""
         self.set_target(self.read_position())
+
+    # ---- 아래는 실제 로봇만 다르게 하는 부분. 기본값은 가상 로봇에 맞춘다. ----
+    def open(self) -> None: ...
+
+    def close(self) -> None: ...
+
+    def read_command(self) -> dict[str, float]:
+        """모터에 실제로 보낸 목표. 학습 데이터의 action으로 기록한다."""
+        return self.read_target()
+
+    def check_target(self, target: dict[str, float]) -> None:
+        """지금 갈 수 없는 자세면 ValueError."""
+
+    def arrived(self, target: dict[str, float]) -> bool:
+        pos = self.read_position()
+        return all(abs(pos[n] - v) < REACHED for n, v in target.items())
+
+    def start_teleop(self) -> None: ...
+
+    @property
+    def following(self) -> bool:
+        """리더암을 따라가고 있는가. 실제 로봇은 자세를 천천히 맞춘 뒤에야 참이 된다."""
+        return True
+
+    def follow(self, t: float) -> None:
+        self.set_target(self.read_leader(t), fast=True)
+
+    def power_on(self) -> None: ...
+
+    def power_off(self, now: bool) -> None: ...
+
+    def recover(self) -> None: ...
+
+    def info(self) -> dict:
+        return {}
 
 
 # 가상 리더암이 반복하는 동작: (걸리는 시간, 자세). 물건을 집어 상자에 넣는 흐름.
@@ -82,7 +128,7 @@ class SimDriver(RobotDriver):
     def read_target(self) -> dict[str, float]:
         return dict(self._target)
 
-    def set_target(self, target: dict[str, float]) -> None:
+    def set_target(self, target: dict[str, float], fast: bool = False) -> None:
         self._target.update(target)
 
     def read_leader(self, t: float) -> dict[str, float]:
@@ -103,9 +149,3 @@ class SimDriver(RobotDriver):
 
     def temperatures(self) -> dict[str, float]:
         return {n: round(31.0 + 14.0 * self._load[n], 1) for n in NAMES}
-
-
-def make_driver(kind: str) -> RobotDriver:
-    if kind == "sim":
-        return SimDriver()
-    raise ValueError(f"지원하지 않는 로봇 드라이버예요: {kind}")
