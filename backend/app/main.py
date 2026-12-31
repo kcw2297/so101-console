@@ -172,11 +172,12 @@ def create_app(settings: Settings | None = None, driver: RobotDriver | None = No
     # ---- 로봇 (async: 이벤트 루프에서만 상태를 바꾼다) ----------------
     @app.get("/api/robot")
     async def robot_info():
+        limits = robot.driver.limits()
         return {
             "name": cfg.robot_name or ("SO-101 (가상)" if robot.driver.kind == "sim" else "SO-101"), "kind": robot.driver.kind, "needs_power": robot.driver.needs_power,
             "cameras": robot.cameras.names, "fps": cfg.record_fps, "notice": cfg.notice,
-            "joints": [{"name": j.name, "label": j.label, "lower": j.lower, "upper": j.upper, "unit": j.unit}
-                       for j in JOINTS],
+            "joints": [{"name": j.name, "label": j.label, "lower": limits[j.name][0], "upper": limits[j.name][1],
+                        "unit": j.unit} for j in JOINTS],
         }
 
     @app.post("/api/robot/claim", status_code=204)
@@ -241,7 +242,7 @@ def create_app(settings: Settings | None = None, driver: RobotDriver | None = No
         if set(body.joints) != {j.name for j in JOINTS}:
             raise HTTPException(422, "모든 관절 값이 필요해요.")
         try:
-            validate_pose(body.joints)
+            validate_pose(body.joints, robot.driver.limits())
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
         p = Pose(name=body.name, joints=body.joints)

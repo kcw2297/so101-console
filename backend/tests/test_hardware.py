@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.hardware import HardwareConfig, HardwareDriver
-from app.joints import NAMES
+from app.joints import NAMES, validate_pose
 from app.main import create_app
 from app.robot import Refused
 
@@ -149,6 +149,20 @@ def test_range_is_enforced(arm):
     d.set_target({"shoulder_pan": 90}, fast=True)
     wait(lambda: d.arrived({"shoulder_pan": 90}))
     wait(lambda: abs(d.read_position()["shoulder_pan"] - 45) < 0.2)
+
+
+def test_folded_pose_can_be_saved_and_reached(arm):
+    """접어 둔 팔은 캘리브레이션한 범위의 끝에 닿아 있다."""
+    d, f, _ = arm
+    f.pos["elbow_flex"] = 3003
+    wait(lambda: d.read_position()["elbow_flex"] > 88)
+    pose = {"elbow_flex": round(d.read_position()["elbow_flex"], 2)}
+    validate_pose(pose, d.limits())
+    d.power_on()
+    d.check_target(pose)
+    d.set_target(pose)
+    wait(lambda: d.arrived(pose))
+    assert f.goal["elbow_flex"] < 3000
 
 
 def test_blocked_joint_stops_the_arm(arm):

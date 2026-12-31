@@ -138,7 +138,7 @@ class RobotRuntime:
             raise Conflict("텔레오퍼레이션을 끈 뒤에 포즈를 실행할 수 있어요.")
         self._require_no_task()
         self._require_healthy()
-        validate_pose(pose)
+        validate_pose(pose, self.driver.limits())
         self.driver.check_target(pose)
         self.driver.set_target(pose)
 

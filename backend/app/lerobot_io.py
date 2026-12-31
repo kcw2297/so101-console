@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from .joints import NAMES
-from .storage import IMAGE, cameras, read_episode, write_episode
+from .storage import IMAGE, cameras, write_episode
 
 
 def features(names: list[str], shape: tuple[int, int, int]) -> dict:

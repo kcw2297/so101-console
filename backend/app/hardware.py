@@ -141,10 +141,16 @@ class HardwareDriver(RobotDriver):
         with self._lock:
             return {"mode": self.mode, "volts": self._volts, "leader": self._leader_pos is not None}
 
+    def limits(self) -> dict[str, tuple[float, float]]:
+        # 접어 둔 팔은 범위의 끝에 닿아 있다. 그 자세도 저장하고 다시 갈 수 있게 1도까지 봐준다.
+        return {n: (lo, hi) if n == "gripper" else (round(lo - 1, 1), round(hi + 1, 1))
+                for n, (lo, hi) in self._range.items()}
+
     def check_target(self, target: dict[str, float]) -> None:
         for n, v in target.items():
             lo, hi = self._limit(n)
-            if not lo <= v <= hi:
+            slack = 2.0 * self._unit[n]  # 이만큼은 거절하지 않고 끝에서 멈춘다
+            if not lo - slack <= v <= hi + slack:
                 raise ValueError(f"{BY_NAME[n].label}은 지금 {lo:.0f}~{hi:.0f} 사이로만 움직일 수 있어요.")
 
     def set_target(self, target: dict[str, float], fast: bool = False) -> None:

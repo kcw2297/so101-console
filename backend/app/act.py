@@ -11,13 +11,11 @@ from pathlib import Path
 import numpy as np
 
 from .cameras import Cameras
-from .joints import JOINTS, NAMES
+from .joints import NAMES
 from .policy import check_start
 from .robot import RobotDriver
 
 BACKEND = Path(__file__).resolve().parent.parent
-LOWER = np.array([j.lower for j in JOINTS], np.float32)
-UPPER = np.array([j.upper for j in JOINTS], np.float32)
 LOAD_SEC = 180.0
 REPLAN = 0.5  # 묶음의 이만큼을 쓰면 지금 화면을 보고 다시 예측한다
 LATE_SEC = 1.0
@@ -68,7 +66,7 @@ class ActPolicy:
         out = self._receive()
         if not np.isfinite(out["actions"]).all():
             raise ValueError("모델이 올바르지 않은 값을 냈어요.")
-        return np.clip(out["actions"], LOWER, UPPER), out["ms"]
+        return out["actions"], out["ms"]
 
     def player(self) -> "ActPlayer":
         return ActPlayer(self)
@@ -102,6 +100,8 @@ class ActPlayer:
             self.waited += 1
             if got := self.policy.result():
                 actions, self.ms = got
+                limits = driver.limits()
+                actions = np.clip(actions, *np.array([limits[n] for n in NAMES], np.float32).T)
                 # 묶음은 맡긴 순간부터의 동작이다. 계산하는 사이에 지나간 만큼은 버린다.
                 late = self.waited if self.started else 0
                 self.queue, self.size, self.asked = list(actions[late:]), len(actions), None

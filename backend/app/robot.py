@@ -6,7 +6,7 @@
 import math
 from abc import ABC, abstractmethod
 
-from .joints import JOINTS, NAMES
+from .joints import JOINTS, LIMITS, NAMES
 
 HOME = {
     "shoulder_pan": 0.0, "shoulder_lift": -60.0, "elbow_flex": 60.0,
@@ -61,6 +61,10 @@ class RobotDriver(ABC):
     def read_command(self) -> dict[str, float]:
         """모터에 실제로 보낸 목표. 학습 데이터의 action으로 기록한다."""
         return self.read_target()
+
+    def limits(self) -> dict[str, tuple[float, float]]:
+        """관절마다 움직일 수 있는 범위. 실제 로봇은 캘리브레이션한 범위라서 조금씩 다르다."""
+        return LIMITS
 
     def check_target(self, target: dict[str, float]) -> None:
         """지금 갈 수 없는 자세면 ValueError."""
