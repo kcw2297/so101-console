@@ -7,7 +7,14 @@ Parameters:
   SolutionStack: { Type: String }
   Cname: { Type: String, Description: "<name>.<region>.elasticbeanstalk.com" }
   AccessCode: { Type: String, NoEcho: true, MinLength: 12 }
+  Notice: { Type: String, Default: "", Description: "Shown on every page" }
+  Domain: { Type: String, Default: "", Description: "Custom domain (optional)" }
+  CertificateArn: { Type: String, Default: "", Description: "ACM certificate in us-east-1 for Domain" }
   InstanceType: { Type: String, Default: t4g.small }
+
+Conditions:
+  HasNotice: !Not [!Equals [!Ref Notice, ""]]
+  HasDomain: !Not [!Equals [!Ref Domain, ""]]
 
 Resources:
   # 계정에 있는 다른 서비스와 섞이지 않게 전용 네트워크를 만든다.
@@ -77,6 +84,10 @@ Resources:
         - { Namespace: "aws:autoscaling:launchconfiguration", OptionName: DisableIMDSv1, Value: "true" }
         - { Namespace: "aws:elasticbeanstalk:application:environment", OptionName: CONSOLE_ACCESS_CODE, Value: !Ref AccessCode }
         - { Namespace: "aws:elasticbeanstalk:application:environment", OptionName: CONSOLE_SEED_DEMO, Value: "1" }
+        - !If
+          - HasNotice
+          - { Namespace: "aws:elasticbeanstalk:application:environment", OptionName: CONSOLE_NOTICE, Value: !Ref Notice }
+          - !Ref AWS::NoValue
 
   # HTTPS 주소를 만들고, 3D 모델처럼 바뀌지 않는 파일을 가까운 곳에서 보내 준다.
   Cdn:
@@ -85,6 +96,11 @@ Resources:
     Properties:
       DistributionConfig:
         Enabled: true
+        Aliases: !If [HasDomain, [!Ref Domain], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasDomain
+          - { AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021 }
+          - !Ref AWS::NoValue
         HttpVersion: http2and3
         PriceClass: PriceClass_200
         Origins:
@@ -197,4 +213,4 @@ Resources:
 
 Outputs:
   PowerFunction: { Value: !Ref PowerFunction }
-  Url: { Value: !Sub "https://${Cdn.DomainName}" }
+  Url: { Value: !If [HasDomain, !Sub "https://${Domain}", !Sub "https://${Cdn.DomainName}"] }

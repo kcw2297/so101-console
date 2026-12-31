@@ -58,6 +58,7 @@ a.nav-item:hover { background: var(--panel); }
 .content { min-width: 0; }
 header { display: flex; gap: 10px; align-items: center; padding: 10px 24px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
 .stop { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; border-color: var(--bad); color: var(--bad); font-weight: 700; }
+.notice { background: var(--soft); padding: 6px 24px; font-size: 13px; text-align: center; }
 .banner { background: var(--bad); color: light-dark(#fff, #2a0d0f); padding: 8px 24px; }
 main { padding: 20px 24px 40px; max-width: 1500px; }
 

@@ -86,11 +86,14 @@ aws cloudformation delete-stack --stack-name so101-console        # 모두 지�
 
 Elastic Beanstalk 서버 한 대(t4g.small)와 CloudFront를 만듭니다. 서버는 매일 밤 12시(한국 시간)에 저절로 꺼지고, 켜는 것은 직접 해야 합니다. 껐다 켜도 데이터는 남지만, 꺼져 있어도 디스크와 IP 주소 요금은 나옵니다. 데이터는 그 서버의 디스크에만 있어, 서버가 교체되면 예시만 남습니다.
 
+자기 도메인을 쓰려면 us-east-1에서 ACM 인증서를 발급받아 `CONSOLE_DOMAIN`과 `CONSOLE_CERTIFICATE`(ARN)를 함께 주고, 도메인의 CNAME을 CloudFront 주소로 연결합니다.
+
 `CONSOLE_ACCESS_CODE`를 정하면 보기는 누구나 할 수 있고, 로봇 조작과 데이터 변경은 코드를 넣은 사람만 할 수 있습니다. 정하지 않으면 누구나 조작할 수 있으므로 인터넷에 열 때는 꼭 정하세요.
 
 | 환경 변수 | 기본값 | 뜻 |
 | --- | --- | --- |
 | `CONSOLE_ACCESS_CODE` | 없음 | 조작에 필요한 접속 코드 (12자 이상) |
+| `CONSOLE_NOTICE` | 없음 | 모든 화면 위에 보여 줄 안내 문구 |
 | `CONSOLE_SEED_DEMO` | `false` | 비어 있을 때 예시 만들기 |
 | `CONSOLE_DATA_DIR` | `data` | 에피소드, 체크포인트, SQLite 위치 |
 | `CONSOLE_DATABASE_URL` | SQLite | 다른 DB를 쓸 때의 주소 |

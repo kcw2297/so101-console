@@ -145,7 +145,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/robot")
     async def robot_info():
         return {
-            "name": cfg.robot_name, "kind": robot.driver.kind, "fps": cfg.record_fps,
+            "name": cfg.robot_name, "kind": robot.driver.kind, "fps": cfg.record_fps, "notice": cfg.notice,
             "joints": [{"name": j.name, "label": j.label, "lower": j.lower, "upper": j.upper, "unit": j.unit}
                        for j in JOINTS],
         }

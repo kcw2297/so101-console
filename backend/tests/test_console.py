@@ -146,3 +146,9 @@ def test_pose_rejected_during_teleop():
     r.set_teleop("a", True)
     with pytest.raises(Conflict):
         r.run_pose("a", HOME)
+
+
+def test_notice_is_optional(tmp_path):
+    for notice in (None, "개인 학습 프로젝트"):
+        with TestClient(create_app(Settings(data_dir=tmp_path, notice=notice))) as c:
+            assert c.get("/api/robot").json()["notice"] == notice

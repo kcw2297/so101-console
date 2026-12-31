@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     static_dir: Path | None = None
     # 인터넷에 공개할 때 정한다. 보기는 누구나, 로봇 조작과 데이터 변경은 이 코드를 아는 사람만.
     access_code: str | None = Field(None, min_length=12)
+    # 모든 화면 위에 보여 줄 안내 문구. 예: 개인 학습 프로젝트라는 설명
+    notice: str | None = None
     # 처음 켤 때 예시 데이터셋, 학습, 에이전트를 만들어 둔다.
     seed_demo: bool = False
 

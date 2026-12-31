@@ -113,6 +113,7 @@ export function App() {
           <p className="version">v0.2.0 · 학습용 프로젝트</p>
         </aside>
         <div className="content">
+          {robot.notice && <p className="notice">{robot.notice}</p>}
           <header>
             <span className={`dot ${live ? (live.fault ? "bad" : "good") : ""}`} />
             <strong>{robot.name}</strong>

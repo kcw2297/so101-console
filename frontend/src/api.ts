@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 export type Pose = Record<string, number>;
 export type JointInfo = { name: string; label: string; lower: number; upper: number; unit: string };
-export type RobotInfo = { name: string; kind: string; fps: number; joints: JointInfo[] };
+export type RobotInfo = { name: string; kind: string; fps: number; notice: string | null; joints: JointInfo[] };
 export type SavedPose = { id: number; name: string; joints: Pose };
 export type Telemetry = {
   position: Pose;
