@@ -36,6 +36,7 @@ class TrainIn(BaseModel):
     save_every: int = Field(1000, ge=100, le=200_000)
     gpu: Annotated[str, StringConstraints(max_length=80)] | None = None  # act일 때 필요
     max_hours: float = Field(2, ge=0.5, le=12)
+    augment: bool = True  # act일 때: 화면을 조금씩 바꿔 가며 배운다
 
     @model_validator(mode="after")
     def _by_kind(self):
@@ -86,7 +87,7 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
             "first_episode": j.episode_ids[0], "grades": j.grades,
             "steps": j.steps, "batch_size": j.batch_size, "learning_rate": j.learning_rate,
             "save_every": j.save_every, "kind": j.kind,
-            "remote": {**{k: j.remote.get(k) for k in ("gpu", "price", "max_hours", "model_repo")},
+            "remote": {**{k: j.remote.get(k) for k in ("gpu", "price", "max_hours", "model_repo", "augment")},
                        "phase": PHASES.get(j.remote.get("phase"))} if j.remote else None, "status": j.status, "error": j.error, "checkpoints": queue.checkpoints(j.id),
             "created_at": iso(j.created_at), "started_at": iso(j.started_at), "finished_at": iso(j.finished_at),
         }
@@ -113,8 +114,8 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
                 paths = [queue.data_dir / p for p in s.scalars(select(Episode.path).where(Episode.id.in_(chosen)))]
                 if not all(p.exists() and cameras(p) for p in paths):
                     raise HTTPException(422, "ACT는 카메라 화면이 있는 에피소드로만 학습할 수 있어요.")
-            remote = {"gpu": body.gpu, "max_hours": body.max_hours} if body.kind == "act" else None
-            job = TrainingJob(**body.model_dump(exclude={"gpu", "max_hours"}), episode_ids=chosen, remote=remote)
+            remote = {"gpu": body.gpu, "max_hours": body.max_hours, "augment": body.augment} if body.kind == "act" else None
+            job = TrainingJob(**body.model_dump(exclude={"gpu", "max_hours", "augment"}), episode_ids=chosen, remote=remote)
             s.add(job)
             s.add(Activity(message=f"{body.name} 학습 추가"))
             s.commit()

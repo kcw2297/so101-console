@@ -31,7 +31,7 @@ export type Job = {
   id: number; name: string; dataset: string; episodes: number; first_episode: number; grades: string[]; steps: number; batch_size: number;
   learning_rate: number; save_every: number; status: JobStatus; error: string | null; checkpoints: number[];
   kind: "small" | "act";
-  remote: { gpu: string; price: number | null; max_hours: number; model_repo: string | null; phase: string | null } | null;
+  remote: { gpu: string; price: number | null; max_hours: number; model_repo: string | null; augment: boolean | null; phase: string | null } | null;
   created_at: string; started_at: string | null; finished_at: string | null;
 };
 export type Gpu = { id: string; name: string; memory: number; price: number; availability: string };

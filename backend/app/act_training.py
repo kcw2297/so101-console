@@ -187,7 +187,7 @@ class ActTrainer:
             ["bash", "-c", 'echo "$SCRIPT" | base64 -d > /tmp/pod_train.py && python3 /tmp/pod_train.py'],
             {"SCRIPT": base64.b64encode(SCRIPT.read_bytes()).decode(), "HF_TOKEN": self.hub.token(),
              "JOB": json.dumps({k: c[k] for k in ("steps", "batch_size", "learning_rate", "save_every", "seed")} | {
-                 "dataset_repo": r["dataset_repo"], "model_repo": r["model_repo"], "lerobot": LEROBOT,
+                 "augment": r.get("augment", False), "dataset_repo": r["dataset_repo"], "model_repo": r["model_repo"], "lerobot": LEROBOT,
                  "log_every": max(10, c["steps"] // 100)})},
             stop_at, f"so101-console-{job['key']}")
         await asyncio.to_thread(self._remember, job_id, pod_id=pod["id"], price=pod["cost"])

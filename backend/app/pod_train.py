@@ -18,6 +18,14 @@ OUT = Path("/tmp/train")
 # 이미지에 든 PyTorch 2.8은 LeRobot 0.7.1을 불러오다 멈춘다. Jetson과 같은 버전으로 맞춘다.
 TORCH = ["torch==2.14.1", "torchvision==0.29.1", "--index-url", "https://download.pytorch.org/whl/cu126"]
 CHECK = "import torch, lerobot.scripts.lerobot_train; x = torch.ones(8, 8, device='cuda'); print(torch.__version__, (x @ x).sum().item())"
+# 화면을 조금씩 밀고 돌리고 밝기를 바꿔 보여 준다. 카메라가 살짝 움직여도 팔과 물건의 관계를 보고 움직이게.
+AUGMENT = {
+    "shift": {"weight": 3.0, "type": "RandomAffine",
+              "kwargs": {"degrees": [-4.0, 4.0], "translate": [0.08, 0.08], "scale": [0.95, 1.05]}},
+    "brightness": {"weight": 1.0, "type": "ColorJitter", "kwargs": {"brightness": [0.7, 1.3]}},
+    "contrast": {"weight": 1.0, "type": "ColorJitter", "kwargs": {"contrast": [0.7, 1.3]}},
+    "saturation": {"weight": 1.0, "type": "ColorJitter", "kwargs": {"saturation": [0.6, 1.4]}},
+}
 UPLOAD_SEC = 120  # Hugging Face는 저장 횟수를 시간당으로 제한한다
 
 rows: list[dict] = []
@@ -33,6 +41,8 @@ def command() -> list[str]:
         f"--policy.optimizer_lr={JOB['learning_rate']}", f"--policy.optimizer_lr_backbone={JOB['learning_rate']}",
         f"--save_freq={JOB['save_every']}", f"--log_freq={JOB['log_every']}", f"--seed={JOB['seed']}",
         "--env_eval_freq=0", "--trackio.enable=false",
+        *(["--dataset.image_transforms.enable=true", "--dataset.image_transforms.max_num_transforms=3",
+           f"--dataset.image_transforms.tfs={json.dumps(AUGMENT)}"] if JOB.get("augment") else []),
     ]
 
 

@@ -51,7 +51,7 @@ export function Training() {
 function NewJob({ onCreated }: { onCreated: (id: number) => void }) {
   const { run } = useConsole();
   const { data: datasets } = useFetch<Dataset[]>("/datasets");
-  const [form, setForm] = useState({ name: "", dataset: 0, kind: "small" as Job["kind"], gpu: "", hours: 2, ...DEFAULTS.small });
+  const [form, setForm] = useState({ name: "", dataset: 0, kind: "small" as Job["kind"], gpu: "", hours: 2, augment: true, ...DEFAULTS.small });
   const act = form.kind === "act";
   const { data: rent } = useFetch<{ reason: string | null; gpus: Gpu[] }>(act ? "/gpus" : null);
   const gpu = rent?.gpus.find((g) => g.id === form.gpu) ?? rent?.gpus[0];
@@ -78,7 +78,7 @@ function NewJob({ onCreated }: { onCreated: (id: number) => void }) {
           const ok = await run(async () => {
             id = (await api<Job>("/training", "POST", {
               name: form.name.trim(), dataset_id: datasetId, grades, steps: form.steps, batch_size: form.batch, learning_rate: form.lr, save_every: form.save,
-              kind: form.kind, ...(act && { gpu: gpu!.id, max_hours: form.hours }),
+              kind: form.kind, ...(act && { gpu: gpu!.id, max_hours: form.hours, augment: form.augment }),
             })).id;
           });
           setBusy(false);
@@ -100,6 +100,10 @@ function NewJob({ onCreated }: { onCreated: (id: number) => void }) {
               </label>
               {number("hours", "시간 제한 (시간)", 0.5, 12, 0.5)}
               <p className="muted">학습이 끝나면 GPU 서버를 바로 지워요. 늦어도 시간 제한에 꺼지므로 비용은 최대 약 ${limit}예요.</p>
+              <label className="check">
+                <input type="checkbox" checked={form.augment} onChange={(e) => setForm({ ...form, augment: e.target.checked })} />
+                화면을 조금씩 바꿔 가며 배우기 <span className="muted">카메라 위치와 밝기가 달라져도 덜 흔들려요</span>
+              </label>
             </>
           ))}
           <label>데이터셋
@@ -168,7 +172,7 @@ function JobDetail({ job, onStop }: { job: Job; onStop: () => void }) {
         <dl className="checks">
           {[["데이터셋", `${job.dataset} · 에피소드 ${job.episodes}개`], ["검수 등급", job.grades.map((g) => GRADES[g as keyof typeof GRADES]).join(", ")],
             ["배치 크기", job.batch_size], ["학습률", job.learning_rate], ["저장 간격", `${job.save_every.toLocaleString()} step`],
-            ...(job.remote ? [["GPU", `${job.remote.gpu.replace("NVIDIA ", "")}${job.remote.price ? ` · 시간당 $${job.remote.price}` : ""}`], ["시간 제한", `${job.remote.max_hours}시간`]] : [])].map(([k, v]) => (
+            ...(job.remote ? [["GPU", `${job.remote.gpu.replace("NVIDIA ", "")}${job.remote.price ? ` · 시간당 $${job.remote.price}` : ""}`], ["시간 제한", `${job.remote.max_hours}시간`], ["화면 바꿔 배우기", job.remote.augment ? "켬" : "끔"]] : [])].map(([k, v]) => (
             <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
           ))}
         </dl>
