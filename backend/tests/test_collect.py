@@ -1,0 +1,139 @@
+"""자동 수집: 휴지를 찾아 시연을 옮겨 실행하고, 판정해서 저장한다. 휴지와 카메라는 가짜다."""
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+from test_real_data import A, FakeCameras, wait
+from test_warp import FPS, make_demo
+
+from app.collect import Judge, load_demos
+from app.config import Settings
+from app.db import Dataset, Episode, make_engine
+from app.joints import NAMES
+from app.kinematics import tool
+from app.main import create_app
+from app.robot import SimDriver
+from app.storage import write_episode
+
+
+class World:
+    """바닥의 휴지 하나. 그리퍼가 그 자리에서 닫히면 따라오고, 열리면 떨어진다."""
+
+    def __init__(self, driver, spot):
+        self.driver, self.spot, self.held_now = driver, np.array(spot), False
+
+    def locate(self, jpeg, q):
+        return None if self.spot is None else self.spot
+
+    def held(self, jpeg):
+        q = np.array([self.driver.read_position()[n] for n in NAMES])
+        if q[5] > 25:
+            self.held_now = False
+        elif self.spot is not None and np.hypot(*(tool(q)[:2, 3] - self.spot)) < 0.02 and tool(q)[2, 3] < 0.06:
+            self.held_now = True
+        return self.held_now
+
+
+def write(tmp_path, count=2):
+    demo = make_demo()
+    n = len(demo.action)
+    engine = make_engine(f"sqlite:///{tmp_path / 'console.db'}")
+    with Session(engine) as s:
+        d = Dataset(name="tissue", source="sim", fps=FPS)
+        for i in range(count):
+            rel = f"datasets/tissue/episode_{i:06d}.parquet"
+            write_episode(tmp_path / rel, i, FPS, demo.state.tolist(), demo.action.tolist(),
+                          {"top": [b"t"] * n, "wrist": [b"w"] * n})
+            d.episodes.append(Episode(index=i, instruction="휴지를 상자에", frames=n, duration=n / FPS, path=rel))
+        s.add(d)
+        s.commit()
+    engine.dispose()
+    return demo
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.runtime.CONTROL_HZ", 240)  # 가상 시간은 dt로 흐르므로 아래에서 빨리 돌린다
+    demo = write(tmp_path)
+    driver = SimDriver()
+    start = dict(zip(NAMES, map(float, demo.action[0]), strict=True))
+    driver._pos, driver._target = dict(start), dict(start)
+    world = World(driver, demo.spot + (0.02, 0.03))
+    app = create_app(Settings(data_dir=tmp_path), driver=driver, cameras=FakeCameras(), eyes=world)
+    robot = app.state.robot
+    tick = robot.tick  # 한 번에 네 주기씩
+    robot.tick = lambda dt: [tick(1 / 60) for _ in range(4)] and None
+    with TestClient(app) as api:
+        api.headers.update(A)
+        api.post("/api/robot/claim", json={"name": "나"})
+        yield api, world, demo
+
+
+def finish(api):
+    wait(lambda: api.get("/api/runs?kind=collect").json(), 60)
+    return api.get("/api/runs?kind=collect").json()[0]
+
+
+def test_collects_a_good_episode(lab):
+    api, world, demo = lab
+    assert api.get("/api/collect?dataset_id=1").json()["demos"] == 2
+    assert api.post("/api/collect/start", json={"dataset_id": 1}).status_code == 204
+    run = finish(api)
+    assert run["status"] == "completed", run
+    e = wait(lambda: [e for e in api.get("/api/datasets/1/episodes").json() if e["index"] == 2])[0]
+    assert (e["grade"], e["tags"], e["instruction"]) == ("GOOD", ["자동 시연"], "휴지를 상자에"), e
+    assert abs(e["duration"] - len(demo.action) / FPS) < 0.5
+    frames = api.get(f"/api/episodes/{e['id']}/frames").json()
+    assert np.hypot(*(tool(np.array(frames["state"][demo.grasp]))[:2, 3] - world.spot)) < 0.01
+    # 스스로 만든 것은 다시 본보기로 쓰지 않는다
+    assert api.get("/api/collect?dataset_id=1").json() == {
+        "demos": 2, "counts": {"자동 시연": {"good": 1, "all": 1}, "모델 실행": {"good": 0, "all": 0}}}
+
+
+def test_miss_is_saved_as_bad(lab):
+    api, world, demo = lab
+    world.held = lambda jpeg: False
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    assert finish(api)["log"][-1]["text"] == "휴지를 집지 못했어요."
+    assert wait(lambda: api.get("/api/collect?dataset_id=1").json()["counts"]["자동 시연"]["all"]) == 1
+
+
+@pytest.mark.parametrize(("spot", "why"), [(None, "찾지 못했어요"), ((0.6, 0.0), "너무 멀어요")])
+def test_does_not_move_when_unsure(lab, spot, why):
+    api, world, demo = lab
+    world.spot = None if spot is None else np.array(spot)
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert run["status"] == "failed" and why in run["message"]
+    assert len(api.get("/api/datasets/1/episodes").json()) == 2
+
+
+def test_stop_discards(lab):
+    api, *_ = lab
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    wait(lambda: api.app.state.robot.recording and api.app.state.robot.recording.state)
+    api.post("/api/robot/stop")
+    assert finish(api)["status"] == "stopped"
+    assert api.app.state.robot.recording is None and len(api.get("/api/datasets/1/episodes").json()) == 2
+
+
+def test_judge_needs_the_box():
+    demo = make_demo()
+    q, over = demo.state[demo.grasp], tool(demo.state[demo.release])[:2, 3]
+    j = Judge(over)
+    for i in range(12):
+        j.look(i * 0.15, i < 8, q)
+    assert j.verdict()[0] == "BAD" and "놓쳤어요" in j.verdict()[1]
+    j = Judge(over)
+    j.look(0, True, q)
+    assert "놓지 않고" in j.verdict()[1]
+
+
+def test_skips_a_demo_with_a_second_try(tmp_path):
+    demo = make_demo()
+    twice = demo.action.copy()
+    twice[70:85, 5] = 5  # 한 번 헛집은 시연
+    for i, a in enumerate((demo.action, twice)):
+        write_episode(tmp_path / f"{i}.parquet", i, FPS, a.tolist(), a.tolist())
+    assert [d.path.stem for d in load_demos([tmp_path / "0.parquet", tmp_path / "1.parquet"], FPS)] == ["0"]

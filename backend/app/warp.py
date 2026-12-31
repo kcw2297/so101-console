@@ -29,14 +29,15 @@ class TooFar(ValueError):
 class Demo:
     path: Path
     fps: int
-    action: np.ndarray  # (프레임, 관절)
+    state: np.ndarray  # (프레임, 관절)
+    action: np.ndarray
     grasp: int  # 그리퍼를 다 오므린 프레임
     release: int  # 다시 벌리기 시작한 프레임
 
     @property
     def spot(self) -> np.ndarray:
         """시연에서 물건을 집은 자리(로봇 기준 x, y)."""
-        return tool(self.action[self.grasp])[:2, 3]
+        return tool(self.state[self.grasp])[:2, 3]
 
 
 def moments(gripper: np.ndarray, fps: int) -> tuple[int, int]:
@@ -82,7 +83,7 @@ def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], m
     reach, turn = r1 - r0, a1 - a0
     if abs(reach) > MAX_REACH or abs(turn) > MAX_TURN:
         raise TooFar("휴지가 시연한 자리에서 너무 멀어요.")
-    out = demo.action.copy()
+    out = demo.action.astype(float)
     for i, w in enumerate(weights(demo)):
         if w <= 0:
             continue

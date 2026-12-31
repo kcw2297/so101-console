@@ -12,14 +12,16 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from .act import ActPolicy
 from .act_training import PHASES, ActTrainer
+from .collect import AUTO, TRIAL, CollectTask, Eyes, load_demos
 from .db import Activity, Dataset, Episode, Plan, Pose, Run, TrainingJob
 from .plan import Graph, PlanTask, check
 from .policy import Policy
 from .runpod import RunPodError
-from .runtime import Conflict, Finished, RobotRuntime
-from .tasks import PolicyTask
+from .runtime import Conflict, Finished, Recording, RobotRuntime
 from .storage import cameras
+from .tasks import PolicyTask, Task
 from .training import TrainingQueue
+from .warp import Demo
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 MIN_SECONDS = 2  # 이보다 짧은 에피소드로는 1초 앞을 배울 수 없다
@@ -54,6 +56,13 @@ class InferIn(BaseModel):
     pose_id: int | None = None
 
 
+class CollectIn(BaseModel):
+    dataset_id: int
+    job_id: int | None = None  # 없으면 시연을 옮겨서, 있으면 이 모델로 움직인다
+    step: int | None = None
+    seconds: float = Field(20, ge=5, le=60)
+
+
 class PlanIn(BaseModel):
     name: Name
     graph: Graph
@@ -76,7 +85,7 @@ def save_run(engine: Engine, f: Finished) -> None:
         s.commit()
 
 
-def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: ActTrainer, Db, Client) -> APIRouter:
+def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: ActTrainer, eyes: Eyes, Db, Client) -> APIRouter:
     r = APIRouter(prefix="/api")
 
     def job_out(j: TrainingJob) -> dict:
@@ -157,9 +166,9 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
 
-    def start(me: str, task: PolicyTask | PlanTask) -> None:
+    def start(me: str, task: Task, recording: Recording | None = None) -> None:
         try:
-            robot.start_task(me, task)
+            robot.start_task(me, task, recording)
         except Exception:
             task.close()
             raise
@@ -180,8 +189,47 @@ def ai_router(engine: Engine, robot: RobotRuntime, queue: TrainingQueue, act: Ac
         robot.require_ready(me)
         start(me, await asyncio.to_thread(prepare))
 
+    # ---- 자동 수집 -------------------------------------------------
+    def examples(s: Session, dataset_id: int) -> tuple[Dataset, list[Demo]]:
+        d = s.get(Dataset, dataset_id)
+        if not d:
+            raise HTTPException(404, "데이터셋을 찾을 수 없어요.")
+        paths = [queue.data_dir / e.path for e in d.episodes
+                 if e.grade != "BAD" and not {AUTO, TRIAL} & set(e.tags)]
+        return d, load_demos([p for p in paths if p.exists() and "wrist" in cameras(p)], d.fps)
+
+    @r.get("/collect")
+    def collect_info(dataset_id: int, s: Db):
+        """본보기로 쓸 시연의 수와, 지금까지 스스로 모은 결과."""
+        d, demos = examples(s, dataset_id)
+        mine = {t: [e for e in d.episodes if t in e.tags] for t in (AUTO, TRIAL)}
+        return {"demos": len(demos), "counts": {
+            t: {"good": sum(e.grade == "GOOD" for e in es), "all": len(es)} for t, es in mine.items()}}
+
+    @r.post("/collect/start", status_code=204)
+    async def start_collect(body: CollectIn, me: Client):
+        def prepare() -> tuple[CollectTask, Recording]:
+            with Session(engine) as s:
+                d, demos = examples(s, body.dataset_id)
+                if not demos:
+                    raise HTTPException(422, "본보기로 쓸 시연이 없어요. 손목 카메라로 집고 놓는 모습을 먼저 기록해 주세요.")
+                if d.source != robot.driver.kind or d.fps != robot.fps:
+                    raise Conflict("가상과 실제, 또는 fps가 다른 데이터는 한 데이터셋에 섞을 수 없어요.")
+                job = s.get(TrainingJob, body.job_id) if body.job_id else None
+                if body.job_id and (not job or job.kind != "act" or body.step is None):
+                    raise HTTPException(404, "모델을 찾을 수 없어요.")
+                tag = TRIAL if job else AUTO
+                rec = Recording(d.name, next(e.instruction for e in d.episodes), [tag] + ([job.name] if job else []),
+                                phase="waiting", images={n: [] for n in robot.cameras.names}, auto=True)
+                title = f"{job.name} · {body.step} step" if job else tag
+                return CollectTask(title, robot.cameras, eyes, demos, rec,
+                                   load_policy(job.id, body.step) if job else None, body.seconds), rec
+
+        robot.require_ready(me)
+        start(me, *await asyncio.to_thread(prepare))
+
     @r.get("/runs")
-    def runs(s: Db, kind: Literal["policy", "plan"], plan_id: int | None = None):
+    def runs(s: Db, kind: Literal["policy", "plan", "collect"], plan_id: int | None = None):
         q = select(Run).where(Run.kind == kind).order_by(Run.id.desc()).limit(30)
         if plan_id is not None:
             q = q.where(Run.plan_id == plan_id)

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from .act_training import ActTrainer
 from .ai import ai_router, save_run
+from .collect import Eyes
 from .cameras import Cameras
 from .config import Settings
 from .db import Activity, Dataset, Episode, Pose, make_engine
@@ -27,6 +28,7 @@ from .runtime import Conflict, Finished, Recording, RobotRuntime
 from .seed import READY, seed_demo
 from .storage import read_episode, read_image, write_episode
 from .training import TrainingQueue
+from .vision import Vision
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # 학습을 지켜보는 동안 20초마다 찍힌다
@@ -87,7 +89,7 @@ class PowerIn(BaseModel):
 
 
 def create_app(settings: Settings | None = None, driver: RobotDriver | None = None,
-               cameras: Cameras | None = None, act: ActTrainer | None = None) -> FastAPI:
+               cameras: Cameras | None = None, act: ActTrainer | None = None, eyes: Eyes | None = None) -> FastAPI:
     cfg = settings or Settings()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     engine = make_engine(cfg.db_url)
@@ -101,6 +103,8 @@ def create_app(settings: Settings | None = None, driver: RobotDriver | None = No
         async def save():
             try:
                 await asyncio.to_thread(save_run, engine, f)
+                if f.recording and f.status == "completed" and f.recording.state:
+                    await asyncio.to_thread(persist, f.recording)
             except Exception:
                 log.exception("saving run failed: %s %s", f.task.title, f.status)
 
@@ -292,7 +296,7 @@ def create_app(settings: Settings | None = None, driver: RobotDriver | None = No
             index = 0 if last is None else last + 1
             rel = f"datasets/{d.name}/episode_{index:06d}.parquet"
             write_episode(cfg.data_dir / rel, index, d.fps, rec.state, rec.action, rec.images)
-            e = Episode(dataset_id=d.id, index=index, instruction=rec.instruction, tags=rec.tags,
+            e = Episode(dataset_id=d.id, index=index, instruction=rec.instruction, tags=rec.tags, grade=rec.grade, reason=rec.reason,
                         frames=len(rec.state), duration=len(rec.state) / d.fps, path=rel)
             s.add(e)
             note(s, f"{d.name} #{index} 에피소드 저장")
@@ -374,7 +378,7 @@ def create_app(settings: Settings | None = None, driver: RobotDriver | None = No
         s.commit()
         return episode_out(e)
 
-    app.include_router(ai_router(engine, robot, queue, act, Db, Client))
+    app.include_router(ai_router(engine, robot, queue, act, eyes or Vision(), Db, Client))
 
     # ---- 상태 ------------------------------------------------------
     @app.get("/api/system")

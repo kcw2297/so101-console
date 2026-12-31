@@ -22,7 +22,7 @@ def make_demo() -> Demo:
             (9, BOX), (10, BOX), (10.5, BOX + [0, 0, 0, 0, 0, 30]), (12, FOLDED + [0, 0, 0, 0, 0, 37]), (14, FOLDED)]
     t = np.arange(14 * FPS) / FPS
     action = np.stack([np.interp(t, [k for k, _ in keys], [q[i] for _, q in keys]) for i in range(6)], axis=1)
-    return Demo(Path("x"), FPS, action, *moments(action[:, 5], FPS))
+    return Demo(Path("x"), FPS, action, action, *moments(action[:, 5], FPS))
 
 
 def test_moments():

@@ -36,11 +36,14 @@ class Recording:
     dataset: str
     instruction: str
     tags: list[str]
-    phase: str = "recording"  # recording | review | saving
+    phase: str = "recording"  # recording | review | saving. 스스로 하는 기록은 waiting에서 시작한다.
     state: list[list[float]] = field(default_factory=list)
     action: list[list[float]] = field(default_factory=list)
     images: dict[str, list[bytes]] = field(default_factory=dict)
     problem: str | None = None  # 기록이 저절로 끝난 이유
+    auto: bool = False  # 작업이 스스로 시작하고 끝내는 기록. 사람이 저장을 누르지 않는다.
+    grade: str | None = None
+    reason: str | None = None
 
 
 @dataclass
@@ -48,6 +51,7 @@ class Finished:
     task: Task
     status: str  # completed | stopped | failed
     message: str | None
+    recording: Recording | None = None
 
 
 class RobotRuntime:
@@ -123,7 +127,7 @@ class RobotRuntime:
     def _halt(self) -> None:
         self.teleop_elapsed = None
         self.driver.hold()
-        if self.recording and self.recording.phase == "recording":
+        if self.recording and self.recording.phase == "recording" and not self.recording.auto:
             self.recording.phase = "review"
         if self.task:
             self._finish("stopped", None)
@@ -186,8 +190,13 @@ class RobotRuntime:
         await asyncio.to_thread(self.cameras.close)
 
     # ---- 작업: 추론과 에이전트 ----------------------------------------
-    def start_task(self, client_id: str, task: Task) -> None:
+    def start_task(self, client_id: str, task: Task, recording: Recording | None = None) -> None:
         self.require_ready(client_id)
+        if recording:
+            if self.cameras.all() is None:
+                raise Conflict("카메라 화면이 들어오지 않고 있어요. 연결을 확인해 주세요.")
+            self._frame_acc = 0.0
+            self.recording = recording
         self.task = task
 
     def require_ready(self, client_id: str) -> None:
@@ -214,7 +223,10 @@ class RobotRuntime:
         task, self.task = self.task, None
         self.driver.hold()
         task.close()
-        self.on_finished(Finished(task, status, message))
+        rec = self.recording if self.recording and self.recording.auto else None
+        if rec:
+            self.recording = None
+        self.on_finished(Finished(task, status, message, rec))
 
     def _tick_task(self, dt: float) -> None:
         try:
@@ -308,6 +320,8 @@ class RobotRuntime:
                     log.exception("control loop failed")
                 self._loop_fault = str(e) or type(e).__name__
                 self.teleop_elapsed = None
+                if self.recording and self.recording.auto:
+                    self.recording = None
                 if self.task:
                     self.task.close()
                 self.task = None
@@ -325,7 +339,7 @@ class RobotRuntime:
             "recording": {
                 "dataset": rec.dataset, "phase": rec.phase, "frames": len(rec.state),
                 "seconds": round(len(rec.state) / self.fps, 1), "problem": rec.problem,
-            } if rec else None,
+            } if rec and not rec.auto else None,
             "task": self.task.snapshot() if self.task else None,
             "following": self.teleop_elapsed is not None and self.driver.following,
             "powered": self.driver.powered,

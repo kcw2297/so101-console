@@ -21,7 +21,7 @@ export type Telemetry = {
   fault: string | null;
 };
 export type TaskState = {
-  kind: "policy" | "plan"; title: string; elapsed: number; paused: boolean;
+  kind: "policy" | "plan" | "collect"; title: string; elapsed: number; paused: boolean; note?: string;
   seconds?: number;
   plan_id?: number; block?: string; round?: number; repeat?: number; waiting?: boolean;
   variables?: Record<string, number | boolean>;

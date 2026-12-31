@@ -1,8 +1,9 @@
-import { Bot, Clapperboard, Database, GitBranch, Hand, KeyRound, LayoutDashboard, OctagonX, Play, Zap } from "lucide-react";
+import { Bot, Clapperboard, Database, GitBranch, Hand, KeyRound, LayoutDashboard, OctagonX, Play, Repeat, Zap } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { accessCode, api, type RobotInfo, type Telemetry, useFetch, useTelemetry } from "./api";
 import { Power } from "./Power";
 import { Agent } from "./pages/Agent";
+import { Collect } from "./pages/Collect";
 import { Control } from "./pages/Control";
 import { Dashboard } from "./pages/Dashboard";
 import { Datasets } from "./pages/Datasets";
@@ -25,6 +26,7 @@ const MENU = [
   { path: "/", label: "대시보드", icon: LayoutDashboard, page: Dashboard },
   { path: "/control", label: "제어", icon: Hand, page: Control, group: "로봇" },
   { path: "/record", label: "기록", icon: Clapperboard, page: Record, group: "데이터" },
+  { path: "/collect", label: "자동 수집", icon: Repeat, page: Collect },
   { path: "/datasets", label: "데이터셋", icon: Database, page: Datasets },
   { path: "/training", label: "학습", icon: Zap, page: Training, group: "AI" },
   { path: "/inference", label: "추론", icon: Play, page: Inference },
