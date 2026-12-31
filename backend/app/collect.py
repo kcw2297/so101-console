@@ -25,6 +25,8 @@ AUTO, TRIAL = "자동 시연", "모델 실행"  # 스스로 기록한 에피소�
 LOOKS = 8  # 휴지 위치는 여러 번 보고 가운데 값을 쓴다
 SPREAD = 0.025  # 볼 때마다 이보다 크게 달라지면 믿지 않는다 (m)
 SEE_BOX = {"elbow_flex": -12.0, "wrist_flex": -7.0}  # 시작 자세에서 이만큼 들면 상자의 앞면이 보인다 (도)
+# 사람은 상자의 오른쪽 앞 모서리 가까이에 놓았다. 오차가 겹쳐도 들어가도록 조금 더 안쪽(앞, 왼쪽)에 놓는다 (m)
+INTO_BOX = np.array([0.02, 0.025])
 CHECK_SEC = 0.15
 CARRY_SEC = 0.7  # 이만큼은 계속 들고 있어야 집은 것으로 본다
 NEAR_BOX = 0.07  # 시연에서 놓던 자리와 이만큼 가까우면 상자 위로 본다
@@ -157,7 +159,7 @@ class CollectTask(Task):
                 look[NAMES.index(name)] += by
             yield from self._one_by_one(driver, look, tuple(SEE_BOX))
             yield from self._pause(0.5)
-            box = yield from self._find(driver, self.eyes.locate_box, "상자")
+            box = (yield from self._find(driver, self.eyes.locate_box, "상자")) + INTO_BOX
             yield from self._one_by_one(driver, self.start, tuple(reversed(SEE_BOX)))
         try:
             index, path = nearest(self.demos, spot, driver.limits(), box)
