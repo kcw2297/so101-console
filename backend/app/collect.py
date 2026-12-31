@@ -136,7 +136,7 @@ class Judge:
                 self.since = None
 
     def verdict(self) -> tuple[str, str]:
-        if self.since is not None and self.carried >= CARRY_SEC:
+        if self.since is not None and self.up is not None and self.carried >= CARRY_SEC:
             return "BAD", "휴지를 놓지 않고 끝났어요."
         if self.dropped_at is None:
             return "BAD", "휴지를 집지 못했어요."

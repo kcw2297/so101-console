@@ -174,6 +174,11 @@ def test_judge_needs_the_box():
     far = carry(Judge(over + (0.0, 0.2)), demo, lambda i: i < demo.release)
     assert far[0] == "BAD" and "놓쳤어요" in far[1]
     assert "놓지 않고" in carry(Judge(over), demo, lambda i: True, end=demo.release)[1]
+    # 놓고 돌아와 바닥 가까이에서 닫을 때 앞이 희어도 다시 집은 것이 아니다
+    j = Judge(over)
+    carry(j, demo, lambda i: i < demo.release)
+    j.look(len(demo.state) / FPS, True, demo.state[demo.grasp])
+    assert j.verdict()[0] == "GOOD"
 
 
 def test_judge_wants_it_held_from_the_floor():
