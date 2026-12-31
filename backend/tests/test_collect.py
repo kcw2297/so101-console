@@ -115,6 +115,17 @@ def test_does_not_move_when_unsure(lab, spot, why):
     assert len(api.get("/api/datasets/1/episodes").json()) == 2
 
 
+@pytest.mark.parametrize(("wrong", "text"), [(4, "상자 위에서 놓았어요"), (2, "볼 때마다 달라요")])
+def test_a_few_wrong_looks(lab, wrong, text):
+    """네 번에 한 번 엉뚱한 곳을 봐도 되지만, 절반이 그러면 멈춘다."""
+    api, world, _ = lab
+    count = iter(range(10**6))
+    world.locate = lambda jpeg, q: world.demo_spot if jpeg == b"w" else world.spot + (0.05 * (next(count) % wrong == 0), 0)
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert text in run["log"][-1]["text"] + (run["message"] or ""), run
+
+
 def test_looks_again_from_above(lab):
     """멀리서 3cm 틀리게 보였어도, 휴지 위에서 다시 보고 제자리에서 집는다."""
     api, world, demo = lab

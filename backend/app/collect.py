@@ -24,7 +24,7 @@ from .warp import Demo, TooFar, moments, nearest
 
 AUTO, TRIAL = "자동 시연", "모델 실행"  # 스스로 기록한 에피소드에 붙이는 태그
 LOOKS = 8  # 휴지 위치는 여러 번 보고 가운데 값을 쓴다
-SPREAD = 0.025  # 볼 때마다 이보다 크게 달라지면 믿지 않는다 (m)
+SPREAD = 0.025  # 볼 때마다 달라져도 되는 폭 (m)
 SEE_BOX = {"elbow_flex": -12.0, "wrist_flex": -7.0}  # 시작 자세에서 이만큼 들면 상자의 앞면이 보인다 (도)
 # 사람은 상자의 오른쪽 앞 모서리 가까이에 놓았다. 오차가 겹쳐도 들어가도록 왼쪽으로 옮겨 가운데에 가깝게 놓는다 (m)
 INTO_BOX = np.array([0.0, 0.025])
@@ -238,9 +238,11 @@ class CollectTask(Task):
             yield from self._pause(0.1)
         if len(seen) < LOOKS:
             raise TaskFailed(f"손목 카메라에서 {what}를 찾지 못했어요. 시연 때 놓던 자리에 놓아 주세요.")
-        if np.ptp(seen, axis=0).max() > SPREAD:
+        # 바닥에 비친 빛을 가끔 잘못 본다. 대부분이 한곳에 모여 있으면 그곳을 믿는다.
+        near = np.linalg.norm(seen - np.median(seen, axis=0), axis=1) < SPREAD / 2
+        if near.sum() < LOOKS * 0.6:
             raise TaskFailed(f"{what} 위치가 볼 때마다 달라요. 움직이지 않는지 확인해 주세요.")
-        return np.median(seen, axis=0)
+        return np.median(np.array(seen)[near], axis=0)
 
     def _scout(self, driver: RobotDriver, spot: np.ndarray, box: np.ndarray | None, index: int,
                path: np.ndarray) -> Generator[None, None, tuple[int, np.ndarray]]:
