@@ -18,6 +18,7 @@ SETTLE_SEC = 1.0  # 집기 전 이만큼은 다 옮긴 자리에서 원래 동�
 LIFT_SEC = 0.5  # 집은 뒤 이만큼 들어 올리고 나서 되돌리기 시작한다
 MAX_REACH = 0.05  # 원래 시연에서 이보다 멀면 손목 기울기나 높이를 믿을 수 없다
 MAX_TURN = 25.0
+NUDGE = (0.0, 0.01, 0.02)  # 놓을 자리에 닿지 않으면 이만큼 더 안쪽에 놓는다. 그래도 상자 안이다 (m)
 CLOSE_DROP = 10.0  # 그리퍼를 이만큼 닫아야 집으려는 동작으로 본다
 
 
@@ -134,8 +135,9 @@ def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, 
         return round(float(tool(d.state[d.grasp])[2, 3]), 2), abs(polar(spot)[0] - polar(seen)[0])
 
     for i in sorted(range(len(demos)), key=cost):
-        try:
-            return i, warp(demos[i], spot, limits, box)
-        except TooFar as e:
-            error = e
+        for by in NUDGE if box is not None else (0.0,):
+            try:
+                return i, warp(demos[i], spot, limits, None if box is None else np.asarray(box) + (by, 0))
+            except TooFar as e:
+                error = e
     raise error
