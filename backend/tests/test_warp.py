@@ -1,0 +1,60 @@
+"""시연을 새 자리로 옮기는 계산. 사람이 한 것처럼 만든 시연으로 확인한다."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app.joints import JOINTS
+from app.kinematics import move, polar, tool
+from app.warp import Demo, TooFar, moments, nearest, warp
+
+FPS = 30
+LIMITS = {j.name: (j.lower - 4, j.upper + 4) for j in JOINTS}
+FOLDED, OVER, DOWN, BOX = (np.array(q, float) for q in (
+    [0, -98, 97, 27, 0, 3], [2, -20, 40, 60, 0, 40], [2, 15, 30, 45, 0, 40], [4, 10, -20, 60, 0, 12]))
+
+
+def make_demo() -> Demo:
+    closed = DOWN.copy()
+    closed[5] = 12
+    keys = [(0, FOLDED), (0.5, FOLDED), (3, OVER), (5, DOWN), (5.5, DOWN), (6.2, closed), (7, closed),
+            (9, BOX), (10, BOX), (10.5, BOX + [0, 0, 0, 0, 0, 30]), (12, FOLDED + [0, 0, 0, 0, 0, 37]), (14, FOLDED)]
+    t = np.arange(14 * FPS) / FPS
+    action = np.stack([np.interp(t, [k for k, _ in keys], [q[i] for _, q in keys]) for i in range(6)], axis=1)
+    return Demo(Path("x"), FPS, action, *moments(action[:, 5], FPS))
+
+
+def test_moments():
+    d = make_demo()
+    assert abs(d.grasp / FPS - 6.2) < 0.25 and abs(d.release / FPS - 10) < 0.3
+    with pytest.raises(ValueError, match="집었다"):
+        moments(np.full(300, 20.0), FPS)
+
+
+def test_move_keeps_height_and_tilt():
+    at, to = tool(DOWN), tool(move(DOWN, 12, 0.03))
+    assert abs(at[2, 3] - to[2, 3]) < 5e-4
+    r0, a0 = polar(at[:2, 3])
+    r1, a1 = polar(to[:2, 3])
+    assert abs(r1 - r0 - 0.03) < 5e-4 and abs(a1 - a0 - 12) < 0.1
+    assert abs(at[2, 2] - to[2, 2]) < 5e-3  # 그리퍼가 바닥을 보는 기울기
+
+
+@pytest.mark.parametrize("shift", [(0.03, 0.0), (-0.03, 0.02), (0.0, -0.04), (0.02, 0.04)])
+def test_grasp_moves_and_the_rest_stays(shift):
+    d = make_demo()
+    out = warp(d, d.spot + shift, LIMITS)
+    assert np.abs(tool(out[d.grasp])[:2, 3] - d.spot - shift).max() < 1e-3
+    assert np.array_equal(out[0], d.action[0]) and np.array_equal(out[d.release:], d.action[d.release:])
+    assert np.array_equal(out[:, 5], d.action[:, 5])
+    height = [tool(q)[2, 3] - tool(p)[2, 3] for p, q in zip(d.action, out, strict=True)]
+    assert max(map(abs, height)) < 1e-3  # 어디서도 원래 시연보다 낮아지지 않는다
+
+
+def test_too_far():
+    d = make_demo()
+    with pytest.raises(TooFar):
+        warp(d, d.spot + (0.12, 0), LIMITS)
+    with pytest.raises(TooFar):
+        nearest([d], d.spot + (0, 0.3), LIMITS)
