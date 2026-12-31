@@ -21,7 +21,7 @@ class World:
     """바닥의 휴지 하나. 그리퍼가 그 자리에서 닫히면 따라오고, 열리면 떨어진다."""
 
     def __init__(self, driver, spot):
-        self.driver, self.spot, self.box, self.held_now = driver, np.array(spot), np.array([0.45, 0.06]), False
+        self.driver, self.spot, self.box, self.held_now = driver, np.array(spot), np.array([0.45, 0.03]), False
         self.demo_spot = np.array(spot) - (0.02, 0.03)
 
     def locate(self, jpeg, q):
@@ -91,7 +91,7 @@ def test_collects_a_good_episode(lab):
     frames = api.get(f"/api/episodes/{e['id']}/frames").json()
     assert np.hypot(*(tool(np.array(frames["state"][demo.grasp]))[:2, 3] - world.spot)) < 0.01
     dropped = tool(np.array(frames["state"][demo.release]))[:2, 3] - tool(demo.state[demo.release])[:2, 3]
-    assert np.hypot(*(dropped - (0, 0.06) - INTO_BOX)) < 0.01  # 상자가 옮겨진 만큼 옮겨 놓는다
+    assert np.hypot(*(dropped - (0, 0.03) - INTO_BOX)) < 0.01  # 상자가 옮겨진 만큼 옮겨 놓는다
     # 스스로 만든 것은 다시 본보기로 쓰지 않는다
     assert api.get("/api/collect?dataset_id=1").json() == {
         "demos": 2, "counts": {"자동 시연": {"good": 1, "all": 1}, "모델 실행": {"good": 0, "all": 0}}}
