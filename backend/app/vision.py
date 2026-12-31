@@ -162,10 +162,14 @@ class Vision:
         return xy if 0.3 < xy[0] < 0.7 and abs(xy[1]) < 0.35 else None
 
     def held(self, jpeg: bytes) -> bool:
-        """빈손이면 고정된 손가락 끝의 보라색이 보이고, 휴지를 쥐면 휴지에 가려진다."""
+        """깊이 쥐면 휴지가 고정된 손가락 끝의 보라색을 가리고, 끝만 물면 두 손가락 바로 앞이 희게 보인다.
+
+        빈손이어도 흰 상자나 바닥의 휴지 위에서는 앞이 희다. 그래서 들어 올리는 동안 이어지는지는 Judge가 본다.
+        """
         img = self._open(jpeg)
         if img is None:
             return False
         hsv = cv2.cvtColor(cv2.GaussianBlur(img[320:384, 192:256], (5, 5), 0), cv2.COLOR_BGR2HSV)
         purple = cv2.inRange(hsv, *PURPLE)[20:50, 18:48]
-        return bool((purple > 0).mean() < 0.85)
+        ahead = _whiteness(cv2.GaussianBlur(img[240:320, 200:300], (5, 5), 0)) > 200
+        return bool((purple > 0).mean() < 0.85 or ahead.mean() > 0.75)

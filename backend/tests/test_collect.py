@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from test_real_data import A, FakeCameras, wait
 from test_warp import FPS, make_demo
 
-from app.collect import DEEPER, INTO_BOX, Judge, load_demos
+from app.collect import DEEPER, INTO_BOX, PICK_BELOW, Judge, load_demos
 from app.config import Settings
 from app.db import Dataset, Episode, make_engine
 from app.joints import NAMES
@@ -160,16 +160,29 @@ def test_stop_discards(lab):
     assert api.app.state.robot.recording is None and len(api.get("/api/datasets/1/episodes").json()) == 2
 
 
+def carry(j, demo, held, start=None, end=None):
+    """집는 순간부터 시연을 따라가며 held(프레임)의 답을 Judge에 넣는다."""
+    for i in range(demo.grasp if start is None else start, end or len(demo.state), 4):
+        j.look(i / FPS, held(i), demo.state[i])
+    return j.verdict()
+
+
 def test_judge_needs_the_box():
     demo = make_demo()
-    q, over = demo.state[demo.grasp], tool(demo.state[demo.release])[:2, 3]
-    j = Judge(over)
-    for i in range(12):
-        j.look(i * 0.15, i < 8, q)
-    assert j.verdict()[0] == "BAD" and "놓쳤어요" in j.verdict()[1]
-    j = Judge(over)
-    j.look(0, True, q)
-    assert "놓지 않고" in j.verdict()[1]
+    over = tool(demo.state[demo.release])[:2, 3]
+    assert carry(Judge(over), demo, lambda i: i < demo.release)[0] == "GOOD"
+    far = carry(Judge(over + (0.0, 0.2)), demo, lambda i: i < demo.release)
+    assert far[0] == "BAD" and "놓쳤어요" in far[1]
+    assert "놓지 않고" in carry(Judge(over), demo, lambda i: True, end=demo.release)[1]
+
+
+def test_judge_wants_it_held_from_the_floor():
+    demo = make_demo()
+    over = tool(demo.state[demo.release])[:2, 3]
+    high = next(i for i in range(demo.grasp, demo.release) if tool(demo.state[i])[2, 3] > PICK_BELOW)
+    # 빈손으로 흰 상자 위를 지나거나, 바닥의 휴지 위에서 닫기만 한 경우
+    assert "집지 못했어요" in carry(Judge(over), demo, lambda i: i < demo.release, high)[1]
+    assert "집지 못했어요" in carry(Judge(over), demo, lambda i: i < demo.grasp + 6)[1]
 
 
 def test_skips_a_demo_with_a_second_try(tmp_path):

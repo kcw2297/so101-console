@@ -64,3 +64,6 @@ def test_held_when_the_finger_tip_is_covered():
     held[330:384, 192:256] = WHITE
     assert not Vision().held(jpeg(empty))
     assert Vision().held(jpeg(held))
+    tip = empty.copy()  # 끝만 물어서 손가락의 보라색이 그대로 보인다
+    tip[230:320, 190:310] = WHITE
+    assert Vision().held(jpeg(tip))

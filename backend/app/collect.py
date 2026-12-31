@@ -36,7 +36,9 @@ CLOSE_ENOUGH = 0.01  # 다시 봐도 휴지 자리가 이만큼 안에서 같으
 SCOUTS = 4
 LAG_SEC = 0.043  # 녹화된 화면은 관절 값보다 이만큼 늦다
 CHECK_SEC = 0.15
-CARRY_SEC = 0.7  # 이만큼은 계속 들고 있어야 집은 것으로 본다
+CARRY_SEC = 1.5  # 들어 올린 뒤 이만큼은 계속 들고 있어야 집은 것으로 본다
+SHUT = 25.0  # 그리퍼가 이보다 벌어져 있으면 들고 있는 것이 아니다 (%)
+PICK_BELOW, RISE = 0.08, 0.05  # 이보다 낮은 데서 쥐기 시작해야 하고, 이만큼 올라간 뒤부터 시간을 센다 (m)
 NEAR_BOX = 0.07  # 시연에서 놓던 자리와 이만큼 가까우면 상자 위로 본다
 
 
@@ -109,16 +111,23 @@ class Judge:
     def __init__(self, over: np.ndarray) -> None:
         self.over = over  # 시연에서 놓던 자리 (x, y)
         self.since: float | None = None
+        self.up: float | None = None  # 들고 올라간 때
         self.missed = 0
         self.carried = 0.0
         self.dropped_at: np.ndarray | None = None
 
     def look(self, t: float, held: bool, q: np.ndarray) -> None:
-        if held:
-            self.since = t if self.since is None else self.since
+        at = tool(q)[:3, 3]
+        # 빈손으로 흰 상자 위를 지날 때를 쥔 것으로 보지 않도록, 쥐는 것은 바닥 가까이에서만 시작된다.
+        if held and q[5] < SHUT and (self.since is not None or at[2] < PICK_BELOW):
+            if self.since is None:
+                self.since, self.low, self.up = t, at[2], None
             self.missed = 0
-            self.carried = max(self.carried, t - self.since)
-            self.last = tool(q)[:3, 3]
+            if self.up is None and at[2] > self.low + RISE:
+                self.up = t
+            if self.up is not None:
+                self.carried = max(self.carried, t - self.up)
+            self.last = at
         elif self.since is not None:
             self.missed += 1
             if self.missed >= 3:  # 한두 번 못 알아본 것은 봐준다
@@ -127,7 +136,7 @@ class Judge:
                 self.since = None
 
     def verdict(self) -> tuple[str, str]:
-        if self.since is not None:
+        if self.since is not None and self.carried >= CARRY_SEC:
             return "BAD", "휴지를 놓지 않고 끝났어요."
         if self.dropped_at is None:
             return "BAD", "휴지를 집지 못했어요."
