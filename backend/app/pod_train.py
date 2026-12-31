@@ -15,6 +15,9 @@ from pathlib import Path
 
 JOB = json.loads(os.environ["JOB"])
 OUT = Path("/tmp/train")
+# 이미지에 든 PyTorch 2.8은 LeRobot 0.7.1을 불러오다 멈춘다. Jetson과 같은 버전으로 맞춘다.
+TORCH = ["torch==2.14.1", "torchvision==0.29.1", "--index-url", "https://download.pytorch.org/whl/cu126"]
+CHECK = "import torch, lerobot.scripts.lerobot_train; x = torch.ones(8, 8, device='cuda'); print(torch.__version__, (x @ x).sum().item())"
 UPLOAD_SEC = 120  # Hugging Face는 저장 횟수를 시간당으로 제한한다
 
 rows: list[dict] = []
@@ -40,9 +43,35 @@ def follow(line: str, started: float) -> None:
                      "elapsed": round(time.monotonic() - started, 1)})
 
 
+def keep(line: str) -> None:
+    """실패했을 때 보여 줄 마지막 몇 줄. 한 줄이 수천 자인 오류도 있어 잘라 둔다."""
+    print(line, end="", flush=True)
+    if line.strip():
+        tail.append(line.rstrip()[:300])
+        del tail[:-30]
+
+
+def run(*command: str) -> int:
+    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    for line in p.stdout:
+        keep(line)
+    return p.wait()
+
+
+def prepare() -> int:
+    """필요한 것을 설치하고, 학습 프로그램이 열리고 GPU가 계산하는지 먼저 확인한다."""
+    pip = [sys.executable, "-m", "pip"]
+    return (run(*pip, "uninstall", "-q", "-y", "torchaudio")  # 옛 PyTorch에 맞춰진 것이라 함께 둘 수 없다
+            or run(*pip, "install", "-q", *TORCH)
+            or run(*pip, "install", "-q", f"lerobot[training]=={JOB['lerobot']}")
+            or run(sys.executable, "-c", CHECK))
+
+
 def main() -> int:
     global phase
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", f"lerobot[training]=={JOB['lerobot']}"], check=True)
+    code = prepare()
+    if code:  # 무엇이 잘못됐는지 콘솔에 알리려면 이것은 있어야 한다
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
     from huggingface_hub import HfApi
 
     hub, repo, sent = HfApi(), JOB["model_repo"], set()
@@ -61,6 +90,9 @@ def main() -> int:
             hub.upload_folder(folder_path=model, path_in_repo=f"step_{int(folder.name):06d}", repo_id=repo)
             sent.add(folder.name)
 
+    if code:
+        report(code=code, tail=tail)
+        return code
     phase = "train"
     report()
     started = time.monotonic()
@@ -78,9 +110,7 @@ def main() -> int:
     uploader = threading.Thread(target=upload)
     uploader.start()
     for line in train.stdout:
-        print(line, end="", flush=True)
-        tail.append(line.rstrip())
-        del tail[:-30]
+        keep(line)
         follow(line, started)
     code = train.wait()
     done.set()
