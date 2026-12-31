@@ -115,6 +115,23 @@ def test_does_not_move_when_unsure(lab, spot, why):
     assert len(api.get("/api/datasets/1/episodes").json()) == 2
 
 
+def test_looks_again_from_above(lab):
+    """멀리서 3cm 틀리게 보였어도, 휴지 위에서 다시 보고 제자리에서 집는다."""
+    api, world, demo = lab
+    right, start = world.spot.copy(), tool(demo.action[0])[:3, 3]
+
+    def locate(jpeg, q):
+        if jpeg == b"w":
+            return world.demo_spot
+        return right - (0.03, 0) if np.linalg.norm(tool(q)[:3, 3] - start) < 0.03 else right
+
+    world.locate = locate
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert [x["text"] for x in run["log"] if "다르게" in x["text"]] == ["3.0cm 다르게 보여요", "0.0cm 다르게 보여요"], run
+    assert "상자 위에서 놓았어요" in run["log"][-1]["text"]
+
+
 def test_needs_to_see_the_box(lab):
     api, world, _ = lab
     world.box = None

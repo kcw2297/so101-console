@@ -35,6 +35,8 @@ class Demo:
     release: int  # 다시 벌리기 시작한 프레임
     spot: np.ndarray  # 첫 화면에서 본 물건 자리(로봇 기준 x, y). 사람은 끌어와 집기도 해서 그리퍼 자리와 다르다.
     box: np.ndarray | None = None  # 첫 화면에서 본 상자 자리
+    hover: int = 0  # 내려가기 직전, 물건이 잘 보이던 프레임
+    near: np.ndarray | None = None  # 그때 본 물건 자리
 
 
 def moments(gripper: np.ndarray, fps: int) -> tuple[int, int]:

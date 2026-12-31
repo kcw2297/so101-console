@@ -27,6 +27,10 @@ SPREAD = 0.025  # 볼 때마다 이보다 크게 달라지면 믿지 않는다 (
 SEE_BOX = {"elbow_flex": -12.0, "wrist_flex": -7.0}  # 시작 자세에서 이만큼 들면 상자의 앞면이 보인다 (도)
 # 사람은 상자의 오른쪽 앞 모서리 가까이에 놓았다. 오차가 겹쳐도 들어가도록 왼쪽으로 옮겨 가운데에 가깝게 놓는다 (m)
 INTO_BOX = np.array([0.0, 0.025])
+HOVER = 0.04  # 집는 높이보다 이만큼 위까지만 미리 가 본다 (m)
+CLOSE_ENOUGH = 0.01  # 다시 봐도 휴지 자리가 이만큼 안에서 같으면 집으러 간다 (m)
+SCOUTS = 4
+LAG_SEC = 0.043  # 녹화된 화면은 관절 값보다 이만큼 늦다
 CHECK_SEC = 0.15
 CARRY_SEC = 0.7  # 이만큼은 계속 들고 있어야 집은 것으로 본다
 NEAR_BOX = 0.07  # 시연에서 놓던 자리와 이만큼 가까우면 상자 위로 본다
@@ -44,6 +48,21 @@ def _middle(look, path: Path, state: np.ndarray, frames: Iterable[int]) -> np.nd
     """여러 화면에서 본 자리의 가운데 값."""
     seen = [at for i in frames if (at := look(read_image(path, "wrist", i), state[i])) is not None]
     return np.median(seen, axis=0) if len(seen) >= LOOKS / 2 else None
+
+
+def _hover(look, path: Path, state: np.ndarray, grasp: int, fps: int) -> tuple[int, np.ndarray] | None:
+    """집으러 내려가기 전에 휴지가 마지막으로 잘 보이던 (프레임, 자리)."""
+    t = np.arange(len(state))
+    then = np.stack([np.interp(t - LAG_SEC * fps, t, joint) for joint in state.T], axis=1)
+    floor = tool(state[grasp])[2, 3] + HOVER
+    seen: list[tuple[int, np.ndarray]] = []
+    for i in range(grasp, 0, -1):
+        if tool(state[i])[2, 3] >= floor and (at := look(read_image(path, "wrist", i), then[i])) is not None:
+            seen.append((i, at))
+            last = seen[-4:]
+            if len(last) == 4 and last[0][0] - i <= 6 and np.ptp([at for _, at in last], axis=0).max() < SPREAD:
+                return last[1][0], np.median([at for _, at in last], axis=0)
+    return None
 
 
 def load_demos(paths: list[Path], fps: int, eyes: Eyes) -> list[Demo]:
@@ -67,8 +86,11 @@ def load_demos(paths: list[Path], fps: int, eyes: Eyes) -> list[Demo]:
         # 실행할 때와 같은 자세, 같은 방법으로 본 자리여야 서로 비교할 수 있다.
         if (spot := _middle(eyes.locate, path, state, range(LOOKS))) is None:
             continue
+        if (hover := _hover(eyes.locate, path, state, grasp, fps)) is None:
+            continue
         # 닫으라고 한 뒤 손가락이 실제로 다 닫히기까지 조금 걸린다.
-        out.append(Demo(path, fps, state, action, min(grasp + int(0.2 * fps), release - 1), release, spot))
+        out.append(Demo(path, fps, state, action, min(grasp + int(0.2 * fps), release - 1), release, spot,
+                        hover=hover[0], near=hover[1]))
     # 상자가 안 보이는 시연도 있다. 녹화하는 동안 상자는 그대로 두었다고 본다.
     box = np.median(boxes, axis=0) if boxes else None
     return [replace(d, box=box) for d in out]
@@ -161,14 +183,17 @@ class CollectTask(Task):
             yield from self._pause(0.5)
             box = (yield from self._find(driver, self.eyes.locate_box, "상자")) + INTO_BOX
             yield from self._one_by_one(driver, self.start, tuple(reversed(SEE_BOX)))
+        self.spot = spot
         try:
             index, path = nearest(self.demos, spot, driver.limits(), box)
         except TooFar as e:
             raise TaskFailed(str(e)) from e
+        if not self.policy:
+            index, path = yield from self._scout(driver, spot, box, index, path)
         demo = self.demos[index]
         over = tool(demo.state[demo.release])[:2, 3]
         self.judge = Judge(over if box is None else over + box - demo.box)
-        x, y = spot * 100
+        x, y = self.spot * 100
         self.rec.phase = "recording"
         if self.policy:
             self.say(f"휴지는 앞으로 {x:.0f}cm, 왼쪽으로 {y:.0f}cm. 모델로 움직여요")
@@ -205,6 +230,33 @@ class CollectTask(Task):
         if np.ptp(seen, axis=0).max() > SPREAD:
             raise TaskFailed(f"{what} 위치가 볼 때마다 달라요. 움직이지 않는지 확인해 주세요.")
         return np.median(seen, axis=0)
+
+    def _scout(self, driver: RobotDriver, spot: np.ndarray, box: np.ndarray | None, index: int,
+               path: np.ndarray) -> Generator[None, None, tuple[int, np.ndarray]]:
+        """내려가기 직전까지 가서 휴지를 다시 보고 돌아온다. 자리가 더 바뀌지 않을 때까지 고친다.
+
+        멀리서는 휴지가 손가락에 가려 몇 cm씩 잘못 보인다. 시연과 같은 높이와 각도에서 보고 시연과의 차이만
+        쓰면 그런 오차가 지워진다. 미리 가 보는 것은 기록하지 않아서, 저장되는 동작은 한 번에 이어진다.
+        """
+        for _ in range(SCOUTS):
+            demo = self.demos[index]
+            way = path[: demo.hover + 1]
+            self.say(f"시연 {index + 1}번으로 휴지 위까지 가서 다시 봐요")
+            yield from self._follow(driver, way)
+            yield from self._pause(0.6)
+            seen = yield from self._find(driver, self.eyes.locate, "휴지")
+            yield from self._follow(driver, way[::-1])
+            spot = demo.spot + seen - demo.near
+            moved = float(np.hypot(*(spot - self.spot)))
+            self.say(f"{moved * 100:.1f}cm 다르게 보여요")
+            if moved < CLOSE_ENOUGH:
+                return index, path
+            self.spot = spot
+            try:
+                index, path = nearest(self.demos, spot, driver.limits(), box)
+            except TooFar as e:
+                raise TaskFailed(str(e)) from e
+        raise TaskFailed("휴지 자리가 볼 때마다 달라서 집으러 가지 않았어요.")
 
     def _watch(self, driver: RobotDriver, moving: Iterator[None]) -> Iterator[None]:
         """움직이는 동안 손목 카메라로 휴지를 들고 있는지 본다."""
