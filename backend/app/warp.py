@@ -16,8 +16,9 @@ from .kinematics import move, polar, tool
 
 SETTLE_SEC = 1.0  # 집기 전 이만큼은 다 옮긴 자리에서 원래 동작대로 내려간다
 LIFT_SEC = 0.5  # 집은 뒤 이만큼 들어 올리고 나서 되돌리기 시작한다
-MAX_REACH = 0.05  # 원래 시연에서 이보다 멀면 손목 기울기나 높이를 믿을 수 없다
+MAX_REACH = 0.065  # 원래 시연에서 이보다 멀면 손목 기울기나 높이를 믿을 수 없다
 MAX_TURN = 25.0
+LOWER = 0.005  # 시연보다 이만큼 낮게 집는다. 닫을 때 휴지가 고정된 손가락 밑으로 빠져나가지 않게 한다 (m)
 NUDGE = (0.0, 0.01, 0.02)  # 놓을 자리에 닿지 않으면 이만큼 더 안쪽에 놓는다. 그래도 상자 안이다 (m)
 CLOSE_DROP = 10.0  # 그리퍼를 이만큼 닫아야 집으려는 동작으로 본다
 
@@ -93,7 +94,7 @@ def _shift(at: np.ndarray, by: np.ndarray) -> tuple[float, float]:
 
 
 def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], box: np.ndarray | None = None,
-         margin: float = 2.0) -> np.ndarray:
+         margin: float = 2.0, lower: float = 0.0) -> np.ndarray:
     """물건을 spot에서 집어 box에 놓도록 바꾼 동작. 닿지 않거나 관절 범위를 벗어나면 TooFar.
 
     spot과 box는 시연 때와 같은 방법으로 본 자리다. 둘의 차이만 쓰므로 카메라 보정이 조금 틀려도 서로 지워진다.
@@ -102,11 +103,15 @@ def warp(demo: Demo, spot: np.ndarray, limits: dict[str, tuple[float, float]], b
     drop = (0.0, 0.0)
     if box is not None and demo.box is not None:
         drop = _shift(tool(demo.state[demo.release])[:2, 3], np.asarray(box) - demo.box)
+    # 마지막으로 다시 보는 자세를 지나서 낮추고, 다 쥔 뒤에 원래 높이로 돌아온다.
+    t, down = np.arange(len(demo.action)), demo.grasp - int(SETTLE_SEC * demo.fps) if demo.low is None else demo.low
+    dip = lower * np.minimum(_smooth((t - down) / (LIFT_SEC * demo.fps)),
+                             1 - _smooth((t - demo.grasp) / (LIFT_SEC * demo.fps)))
     out = demo.action.astype(float)
     for i, (g, d) in enumerate(zip(*_paths(demo), strict=True)):
         if g <= 0 and d <= 0:
             continue
-        q = move(demo.action[i], g * pick[0] + d * drop[0], g * pick[1] + d * drop[1])
+        q = move(demo.action[i], g * pick[0] + d * drop[0], g * pick[1] + d * drop[1], -float(dip[i]))
         if q is None:
             raise TooFar("팔이 닿지 않는 자리예요.")
         out[i] = q
@@ -137,7 +142,8 @@ def nearest(demos: list[Demo], spot: np.ndarray, limits: dict[str, tuple[float, 
     for i in sorted(range(len(demos)), key=cost):
         for by in NUDGE if box is not None else (0.0,):
             try:
-                return i, warp(demos[i], spot, limits, None if box is None else np.asarray(box) + (by, 0))
+                return i, warp(demos[i], spot, limits, None if box is None else np.asarray(box) + (by, 0),
+                               lower=LOWER)
             except TooFar as e:
                 error = e
     raise error
