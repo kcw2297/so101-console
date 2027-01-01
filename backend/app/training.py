@@ -30,11 +30,14 @@ class TrainingQueue:
         return self.data_dir / "training" / str(job_id)
 
     def checkpoints(self, job_id: int) -> list[int]:
-        return sorted(int(p.stem.removeprefix("step_")) for p in self.folder(job_id).glob("step_*.npz")
-                      if not p.name.endswith(".tmp.npz"))
+        """작은 모델은 step_*.npz 파일, ACT는 step_* 폴더 하나가 체크포인트 하나다."""
+        found = [p.stem for p in self.folder(job_id).glob("step_*.npz") if not p.name.endswith(".tmp.npz")]
+        found += [p.parent.name for p in self.folder(job_id).glob("step_*/ready")]
+        return sorted(int(name.removeprefix("step_")) for name in found)
 
     def checkpoint_path(self, job_id: int, step: int) -> Path:
-        return self.folder(job_id) / f"step_{step:06d}.npz"
+        act = self.folder(job_id) / f"step_{step:06d}"
+        return act if (act / "ready").exists() else act.with_suffix(".npz")
 
     def metrics(self, job_id: int) -> list[dict]:
         path = self.folder(job_id) / "metrics.jsonl"
@@ -104,7 +107,8 @@ class TrainingQueue:
     # ---- 아래는 스레드에서 실행되는 DB 작업 ------------------------------
     def _take(self) -> int | None:
         with Session(self.engine) as s:
-            job = s.scalar(select(TrainingJob).where(TrainingJob.status == "queued").order_by(TrainingJob.id).limit(1))
+            job = s.scalar(select(TrainingJob).where(TrainingJob.status == "queued", TrainingJob.kind == "small")
+                           .order_by(TrainingJob.id).limit(1))
             if job is None:
                 return None
             episodes = s.scalars(select(Episode).where(Episode.id.in_(job.episode_ids)).order_by(Episode.index)).all()
@@ -138,7 +142,7 @@ class TrainingQueue:
 
     def _fail_interrupted(self) -> None:
         with Session(self.engine) as s:
-            for job in s.scalars(select(TrainingJob).where(TrainingJob.status == "training")):
+            for job in s.scalars(select(TrainingJob).where(TrainingJob.status == "training", TrainingJob.kind == "small")):
                 job.status, job.finished_at = "failed", now()
                 job.error = "학습 중에 서버가 다시 시작됐어요. 저장된 체크포인트는 쓸 수 있어요."
             s.commit()

@@ -2,6 +2,7 @@ import { Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useConsole } from "../App";
 import { api, type Pose, type SavedPose, useFetch } from "../api";
+import { LiveCameras } from "../Cameras";
 import { RobotView } from "../RobotView";
 
 export function Control() {
@@ -15,11 +16,14 @@ export function Control() {
     if (!draft && live) setDraft(live.position);
   }, [draft, live]);
 
-  const blocked = !live ? "로봇과 연결이 끊겼어요." : live.teleop ? "텔레오퍼레이션을 끄면 포즈를 실행할 수 있어요." : live.task ? `'${live.task.title}' 실행이 끝나면 포즈를 실행할 수 있어요.` : !mine ? "제어를 시작하면 로봇을 움직일 수 있어요." : null;
+  const blocked = !live ? "로봇과 연결이 끊겼어요." : live.teleop ? "텔레오퍼레이션을 끄면 포즈를 실행할 수 있어요." : live.task ? `'${live.task.title}' 실행이 끝나면 포즈를 실행할 수 있어요.` : !mine ? "제어를 시작하면 로봇을 움직일 수 있어요." : !live.powered ? "위에서 로봇팔의 힘을 켜면 움직일 수 있어요." : null;
 
   return (
     <div className="grid control">
-      <RobotView pose={live?.position ?? null} ghost={draft} caption="파란 그림자는 아직 실행하지 않은 자세" />
+      <div className="stack">
+        <RobotView pose={live?.position ?? null} ghost={draft} caption="파란 그림자는 아직 실행하지 않은 자세" />
+        <LiveCameras />
+      </div>
       <div className="stack">
         <section className="card">
           <div className="row between">

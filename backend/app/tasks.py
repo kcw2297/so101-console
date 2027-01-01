@@ -3,11 +3,9 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 
-from .policy import Policy, PolicyPlayer
+from .act import ActPolicy
+from .policy import Policy
 from .robot import RobotDriver
-
-REACHED = 1.5  # 목표와의 차이가 이보다 작으면 도착한 것으로 본다
-MOVE_TIMEOUT = 10.0
 
 
 class TaskFailed(Exception):
@@ -46,19 +44,19 @@ class Task(ABC):
     def snapshot(self) -> dict:
         return {"kind": self.kind, "title": self.title, "elapsed": round(self.elapsed, 1), "paused": self.paused}
 
+    def close(self) -> None:
+        """끝났거나 시작하지 못했을 때 한 번 부른다. 모델이 쓰던 메모리를 돌려준다."""
+
     def move_to(self, driver: RobotDriver, target: dict[str, float]) -> Iterator[None]:
         driver.set_target(target)
-        until = self.elapsed + MOVE_TIMEOUT
-        while True:
-            pos = driver.read_position()
-            if all(abs(pos[n] - v) < REACHED for n, v in target.items()):
-                return
+        until = self.elapsed + driver.move_timeout
+        while not driver.arrived(target):
             if self.elapsed > until:
-                raise TaskFailed(f"{MOVE_TIMEOUT:.0f}초 안에 목표 자세에 도착하지 못했어요.")
+                raise TaskFailed(f"{driver.move_timeout:.0f}초 안에 목표 자세에 도착하지 못했어요.")
             yield
 
-    def play(self, driver: RobotDriver, policy: Policy, seconds: float) -> Iterator[None]:
-        player = PolicyPlayer(policy)
+    def play(self, driver: RobotDriver, policy: Policy | ActPolicy, seconds: float) -> Iterator[None]:
+        player = policy.player()
         until = self.elapsed + seconds
         while self.elapsed < until:
             try:
@@ -74,7 +72,7 @@ class PolicyTask(Task):
 
     kind = "policy"
 
-    def __init__(self, title: str, policy: Policy, seconds: float, start: dict[str, float] | None) -> None:
+    def __init__(self, title: str, policy: Policy | ActPolicy, seconds: float, start: dict[str, float] | None) -> None:
         super().__init__(title)
         self.policy, self.seconds, self.start = policy, seconds, start
 
@@ -83,6 +81,9 @@ class PolicyTask(Task):
             yield from self.move_to(driver, self.start)
         self.elapsed = 0.0  # 준비 자세로 가는 시간은 빼고 센다
         yield from self.play(driver, self.policy, self.seconds)
+
+    def close(self) -> None:
+        self.policy.close()
 
     def snapshot(self) -> dict:
         return {**super().snapshot(), "seconds": self.seconds}

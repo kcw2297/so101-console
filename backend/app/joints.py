@@ -25,12 +25,16 @@ BY_NAME = {j.name: j for j in JOINTS}
 NAMES = [j.name for j in JOINTS]
 
 
-def validate_pose(pose: dict[str, float]) -> dict[str, float]:
+LIMITS = {j.name: (j.lower, j.upper) for j in JOINTS}
+
+
+def validate_pose(pose: dict[str, float], limits: dict[str, tuple[float, float]] = LIMITS) -> dict[str, float]:
     """알 수 없는 관절과 범위를 벗어난 값을 조용히 자르지 않고 거부한다."""
     for name, value in pose.items():
         joint = BY_NAME.get(name)
         if joint is None:
             raise ValueError(f"알 수 없는 관절이에요: {name}")
-        if not joint.lower <= value <= joint.upper:  # NaN도 여기서 걸린다
-            raise ValueError(f"{joint.label} 값은 {joint.lower}~{joint.upper} 사이여야 해요.")
+        lower, upper = limits[name]
+        if not lower <= value <= upper:  # NaN도 여기서 걸린다
+            raise ValueError(f"{joint.label} 값은 {lower:g}~{upper:g} 사이여야 해요.")
     return pose

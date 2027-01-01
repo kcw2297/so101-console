@@ -10,13 +10,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .joints import JOINTS, NAMES
+from .joints import BY_NAME, JOINTS, NAMES
 from .robot import RobotDriver
 
 LOWER = np.array([j.lower for j in JOINTS], dtype=np.float32)
 UPPER = np.array([j.upper for j in JOINTS], dtype=np.float32)
 HISTORY_SEC = (0.0, 0.1, 0.3, 0.6, 1.2)  # 지난 상태를 함께 보면 같은 자세에서도 어디서 오던 길인지 구별된다
 HIDDEN = 192
+MAX_START_DIFF = 30.0
 
 
 def offsets(fps: int) -> list[int]:
@@ -84,6 +85,21 @@ class Policy:
             raise ValueError("모델이 올바르지 않은 값을 냈어요.")
         return np.clip(denormalize(out), LOWER, UPPER)
 
+    def player(self) -> "PolicyPlayer":
+        return PolicyPlayer(self)
+
+    def close(self) -> None: ...
+
+
+def check_start(driver: RobotDriver, first: dict[str, float]) -> None:
+    """시연과 동떨어진 자세에서 실행하면 팔이 엉뚱한 길로 크게 움직인다."""
+    if not driver.needs_power:
+        return
+    pos = driver.read_position()
+    far = [BY_NAME[n].label for n, v in first.items() if n != "gripper" and abs(v - pos[n]) > MAX_START_DIFF]
+    if far:
+        raise ValueError(f"모델이 시작하려는 자세와 지금 자세가 많이 달라요 ({', '.join(far)}). 시연을 시작하던 자세로 옮겨 주세요.")
+
 
 class PolicyPlayer:
     """제어 루프 안에서 모델을 돌린다. 묶음 하나를 다 쓰면 그때의 상태를 보고 다시 예측한다."""
@@ -93,6 +109,7 @@ class PolicyPlayer:
         self.states: list[list[float]] = []
         self.queue: list[np.ndarray] = []
         self.acc = 1.0
+        self.started = False
 
     def tick(self, driver: RobotDriver, dt: float) -> None:
         self.acc += dt * self.policy.fps
@@ -102,7 +119,10 @@ class PolicyPlayer:
             self.states = [*self.states, [pos[n] for n in NAMES]][-(self.policy.history[-1] + 1):]
             if not self.queue:
                 self.queue = list(self.policy.predict(self.states))
-            driver.set_target(dict(zip(NAMES, map(float, self.queue.pop(0)), strict=True)))
+                if not self.started:
+                    check_start(driver, dict(zip(NAMES, map(float, self.queue[0]), strict=True)))
+                    self.started = True
+            driver.set_target(dict(zip(NAMES, map(float, self.queue.pop(0)), strict=True)), fast=True)
 
 
 def save_checkpoint(path: Path, net: Mlp, fps: int, chunk: int) -> None:

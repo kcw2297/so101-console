@@ -1,5 +1,6 @@
 import { useConsole } from "../App";
 import { ago, gb, type System, useFetch } from "../api";
+import { LiveCameras } from "../Cameras";
 import { RobotView } from "../RobotView";
 
 export function Dashboard() {
@@ -9,8 +10,12 @@ export function Dashboard() {
   const checks: [string, string, "good" | "bad" | ""][] = [
     ["서버 연결", live ? "정상" : "끊김", live ? "good" : "bad"],
     ["제어 루프", sys ? (sys.loop_ok ? "정상" : "멈춤") : "확인 중", sys ? (sys.loop_ok ? "good" : "bad") : ""],
+    ...(robot.needs_power ? [
+      ["모터 전압", live?.arm.volts ? `${live.arm.volts.toFixed(1)} V` : "알 수 없음", live?.arm.volts ? "good" : ""],
+      ["리더암", live?.arm.leader ? "정상" : "연결 안 됨", live?.arm.leader ? "good" : "bad"],
+    ] as [string, string, "good" | "bad" | ""][] : []),
     ["모터 온도", hot === null ? "알 수 없음" : `최고 ${hot.toFixed(0)}°C`, hot === null ? "" : hot < 60 ? "good" : "bad"],
-    ["카메라", robot.kind === "sim" ? "가상 로봇에는 없음" : "확인 필요", ""],
+    ["카메라", robot.cameras.length ? `${robot.cameras.length}대` : robot.kind === "sim" ? "가상 로봇에는 없음" : "없음", ""],
   ];
   const job = live?.recording
     ? `${live.recording.dataset} ${live.recording.phase === "recording" ? "기록 중" : "저장 대기"} · ${live.recording.seconds}초`
@@ -19,7 +24,10 @@ export function Dashboard() {
 
   return (
     <div className="grid dash">
-      <RobotView pose={live?.position ?? null} ghost={live?.target} caption={live ? "실시간" : "연결 끊김"} />
+      <div className="stack">
+        <RobotView pose={live?.position ?? null} ghost={live?.target} caption={live ? "실시간" : "연결 끊김"} />
+        <LiveCameras />
+      </div>
       <div className="stack">
         <section className="card">
           <h2>로봇 상태</h2>

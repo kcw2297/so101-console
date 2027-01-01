@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { navigate, useConsole } from "../App";
 import { api, type Job, type RunRecord, type SavedPose, useFetch } from "../api";
+import { LiveCameras } from "../Cameras";
 import { RobotView } from "../RobotView";
 import { RunHistory } from "../RunHistory";
 
@@ -9,9 +10,10 @@ export function Inference() {
   const { data: jobs } = useFetch<Job[]>("/training");
   const { data: poses } = useFetch<SavedPose[]>("/poses");
   const { data: runs, reload } = useFetch<RunRecord[]>("/runs?kind=policy", 3000);
-  const models = jobs?.flatMap((j) => [...j.checkpoints].reverse().map((step) => ({ key: `${j.id}:${step}`, name: j.name, step }))) ?? [];
+  const models = jobs?.flatMap((j) => [...j.checkpoints].reverse().map((step) => ({ key: `${j.id}:${step}`, name: j.name, step, guide: j.kind === "act" ? j.first_episode : undefined }))) ?? [];
   const [picked, setPicked] = useState(() => sessionStorage.getItem("checkpoint") ?? "");
   const [seconds, setSeconds] = useState(20);
+  const [opening, setOpening] = useState(false); // ACT는 모델을 여는 데 수십 초가 걸린다
   const [pose, setPose] = useState<number | null>(null); // null이면 아직 고르지 않음, 0이면 지금 자세
   const model = models.find((m) => m.key === picked) ?? models[0];
   const poseId = pose ?? poses?.[0]?.id ?? 0;
@@ -24,13 +26,17 @@ export function Inference() {
     : !mine ? "제어를 시작하면 실행할 수 있어요."
     : live.recording ? "기록을 저장하거나 버린 뒤에 실행할 수 있어요."
     : live.teleop ? "텔레오퍼레이션을 끄면 실행할 수 있어요."
+    : !live.powered ? "위에서 로봇팔의 힘을 켜면 움직일 수 있어요."
     : null;
 
   return (
     <div className="grid control">
+      <div className="stack">
       <RobotView pose={live?.position ?? null} ghost={live?.target} caption={running ? "파란 그림자는 모델이 정한 목표" : "실시간"}>
         {running && <div className="rec" role="status">{task.title} · {task.elapsed.toFixed(0)} / {task.seconds}초</div>}
       </RobotView>
+      <LiveCameras guide={model?.guide} />
+      </div>
       <div className="stack">
         <section className="card">
           <h2>모델 실행</h2>
@@ -40,7 +46,8 @@ export function Inference() {
             <form onSubmit={(e) => {
               e.preventDefault();
               const [job_id, step] = model.key.split(":").map(Number);
-              run(() => api("/inference/start", "POST", { job_id, step, seconds, pose_id: poseId || null }));
+              setOpening(true);
+              run(() => api("/inference/start", "POST", { job_id, step, seconds, pose_id: poseId || null })).then(() => setOpening(false));
             }}>
               <label>체크포인트
                 <select value={model?.key ?? ""} onChange={(e) => { setPicked(e.target.value); sessionStorage.setItem("checkpoint", e.target.value); }}>
@@ -59,7 +66,7 @@ export function Inference() {
               <p className="muted">{blocked ?? "실행하면 로봇이 스스로 움직여요. 언제든 위의 정지를 누를 수 있어요."}</p>
               {live && !live.owner
                 ? <button type="button" className="primary big" onClick={claim}>제어 시작</button>
-                : <button className="primary big" disabled={!!blocked || !model}>실행</button>}
+                : <button className="primary big" disabled={!!blocked || !model || opening}>{opening ? "모델을 여는 중" : "실행"}</button>}
             </form>
           )}
           {running && <button className="danger big" onClick={() => run(() => api("/robot/stop", "POST"))}>실행 멈추기</button>}
