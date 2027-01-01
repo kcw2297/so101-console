@@ -33,6 +33,11 @@ MAX_START_DIFF_DEG = 30.0  # 두 팔의 자세가 이보다 다르면 텔레오�
 HEARTBEAT_SEC = 0.5  # 제어 루프가 이만큼 조용하면 콘솔이 멈춘 것으로 보고 팔을 세운다
 LOST_SEC = 0.5
 TEMP_READS = 3  # 온도는 가끔 엉뚱한 값이 섞여 온다. 연속으로 읽힌 값만 믿는다.
+# 접어서 쉬는 자세에서 그리퍼 쪽 두 관절의 각도. 힘을 끌 때마다 손목이 목표에 1.2도쯤 못 미쳐 서고 힘이 빠지면 1도쯤
+# 내려간다. 켠 순간의 자세로 돌아가면 그 차이가 쌓여 쉬는 각도가 한 번에 0.3도씩 밀리므로, 늘 같은 자세로 돌아간다.
+FOLDED_REST = {"wrist_flex": 67.7, "wrist_roll": -6.0}
+FOLDED_NEAR_DEG = 12.0  # 켰을 때 이보다 멀면 접힌 것이 아니다. 그때는 켠 순간의 자세로 돌아간다.
+TOUCH_DEG, TOUCH_SEC = 5.0, 0.4  # 접으며 내려가는 손목이 이만큼 막히면 바닥에 닿은 것이라 거기서 힘을 뺀다
 ARRIVED_DEG = 6.0  # 중력 때문에 목표보다 조금 처진 채 멈추므로 가상 로봇보다 넉넉하게 본다
 
 
@@ -84,12 +89,14 @@ class HardwareDriver(RobotDriver):
         self._goal = dict(self._pos)
         self._target = dict(self._pos)
         self._speed = cfg.slow
-        self._rest: dict[str, float] | None = None  # 힘을 켠 자세. 끌 때 여기로 돌아간다.
+        self._rest: dict[str, float] | None = None  # 힘을 켠 자세(접혀 있었으면 늘 같은 접힌 자세). 끌 때 여기로 돌아간다.
+        self._touch_since: float | None = None
         self._signal: list[dict[str, float]] = []
         self._lag_since: dict[str, float] = {}
         self._last_ok = self._leader_ok = self._beat = time.monotonic()
         self._temps: dict[str, list[int]] = {n: [] for n in NAMES}
         self._volts: float | None = None
+        self._weakest: str | None = None  # 전압이 가장 낮게 읽힌 관절
         self._steps = 0
         self._unit = dict.fromkeys(NAMES, 1.0)  # 1도에 해당하는 값. 그리퍼만 %라서 다르다.
         self._range = {n: (BY_NAME[n].lower, BY_NAME[n].upper) for n in NAMES}
@@ -139,7 +146,8 @@ class HardwareDriver(RobotDriver):
 
     def info(self) -> dict:
         with self._lock:
-            return {"mode": self.mode, "volts": self._volts, "leader": self._leader_pos is not None}
+            return {"mode": self.mode, "volts": self._volts, "weakest": self._weakest,
+                    "leader": self._leader_pos is not None}
 
     def limits(self) -> dict[str, tuple[float, float]]:
         # 접어 둔 팔은 범위의 끝에 닿아 있다. 그 자세도 저장하고 다시 갈 수 있게 1도까지 봐준다.
@@ -343,9 +351,12 @@ class HardwareDriver(RobotDriver):
         if powered:
             bus.sync_write("Goal_Position", goal)
             self._check_lag(present, goal, now)
-            if self.mode == "return" and all(abs(goal[n] - self._rest[n]) < 0.05 for n in NAMES):
-                time.sleep(0.3)
-                self._torque_off()
+            if self.mode == "return":
+                if self._touched(present, goal, now):
+                    self._torque_off()
+                elif all(abs(goal[n] - self._rest[n]) < 0.05 for n in NAMES):
+                    time.sleep(0.3)
+                    self._torque_off()
         if self._steps % 10 == 0:
             self._read_slow(bus)
         self._steps += 1
@@ -375,7 +386,8 @@ class HardwareDriver(RobotDriver):
         with self._lock:
             for n in NAMES:
                 self._temps[n] = [*self._temps[n], temps[n]][-TEMP_READS:]
-            self._volts = min(volts.values()) / 10
+            self._weakest = min(volts, key=volts.get)
+            self._volts = volts[self._weakest] / 10
 
     def _plan(self, now: float) -> None:
         """이번 주기에 어디로, 얼마나 빨리 갈지 정한다."""
@@ -406,6 +418,15 @@ class HardwareDriver(RobotDriver):
         for n in NAMES:
             limit = self._speed * self._unit[n] / HZ
             self._goal[n] += max(-limit, min(limit, self._target[n] - self._goal[n]))
+
+    def _touched(self, present: dict, goal: dict, now: float) -> bool:
+        """어깨와 팔꿈치는 다 접혔는데 손목만 막혀 있는지."""
+        folded = all(abs(present[n] - self._rest[n]) < TOUCH_DEG for n in ("shoulder_lift", "elbow_flex"))
+        if self._rest["elbow_flex"] < 85 or not folded or abs(present["wrist_flex"] - goal["wrist_flex"]) < TOUCH_DEG:
+            self._touch_since = None
+            return False
+        self._touch_since = self._touch_since or now
+        return now - self._touch_since > TOUCH_SEC
 
     def _check_lag(self, present: dict, goal: dict, now: float) -> None:
         for n in NAMES:
@@ -453,7 +474,7 @@ class HardwareDriver(RobotDriver):
             bus.disable_torque(num_retry=5)  # 몇 개만 켜진 채로 두지 않는다
             raise
         with self._lock:
-            self._pos, self._rest = pos, dict(pos)
+            self._pos, self._rest, self._touch_since = pos, self._resting(pos), None
             self._set_pan(pos["shoulder_pan"])
             self._freeze()
             self.powered = True
@@ -463,6 +484,13 @@ class HardwareDriver(RobotDriver):
             self._pos = {n: float(after[n]) for n in NAMES}
             if any(abs(after[n] - pos[n]) > MAX_JUMP_DEG * self._unit[n] for n in NAMES):
                 self._stop_with("힘을 켤 때 팔이 움직여서 멈췄어요.")
+
+    @staticmethod
+    def _resting(pos: dict[str, float]) -> dict[str, float]:
+        """힘을 끌 때 돌아갈 자세."""
+        folded = pos["shoulder_lift"] < -85 and pos["elbow_flex"] > 85 and all(
+            abs(pos[n] - v) < FOLDED_NEAR_DEG for n, v in FOLDED_REST.items())
+        return {**pos, **FOLDED_REST} if folded else dict(pos)
 
     def _torque_off(self) -> None:
         self.follower.bus.disable_torque(num_retry=5)

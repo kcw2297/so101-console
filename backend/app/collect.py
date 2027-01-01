@@ -44,6 +44,8 @@ SETTLED = 0.006  # 남은 거리가 이보다 짧으면 그만큼 옮겨서 집�
 NUDGES = {"제자리": (0.0, 0.0), "왼쪽": (0.0, 0.01), "오른쪽": (0.0, -0.01), "앞": (0.01, 0.0), "뒤": (-0.01, 0.0)}
 SHRUNK = 0.5  # 휴지의 넓이가 같은 높이에서 본 넓이의 가운데 값보다 이만큼 작으면 조각만 본 것이다
 SCOUTS = 4
+ACROSS = 30.0  # 휴지 위에서 다음 자리 위로 곧장 옮겨 갈 때 가장 빠른 관절의 속도 (도/초)
+FINISH_BY = 145.0  # 이때까지 끝낼 수 없으면 집으러 가지 않는다 (초)
 LAG_SEC = 0.043  # 녹화된 화면은 관절 값보다 이만큼 늦다
 CHECK_SEC = 0.15
 CARRY_SEC = 1.5  # 들어 올린 뒤 이만큼은 계속 들고 있어야 집은 것으로 본다
@@ -67,8 +69,9 @@ def remaining(mouths: list[np.ndarray], seen: list[np.ndarray]) -> tuple[np.ndar
 class Eyes(Protocol):
     """손목 카메라 화면을 읽는 쪽 (vision.py)."""
 
-    def locate(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None: ...
-    def outline(self, jpeg: bytes, q: np.ndarray) -> tuple[np.ndarray, float] | None: ...
+    def locate(self, jpeg: bytes, q: np.ndarray, near: np.ndarray | None = None) -> np.ndarray | None: ...
+    def outline(
+        self, jpeg: bytes, q: np.ndarray, near: np.ndarray | None = None) -> tuple[np.ndarray, float] | None: ...
     def locate_box(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None: ...
     def held(self, jpeg: bytes) -> bool: ...
 
@@ -184,6 +187,7 @@ class CollectTask(Task):
         self.policy, self.seconds, self.look_only = policy, seconds, look_only
         self.start = np.median([d.action[0] for d in demos], axis=0)
         self.note = "준비"
+        self.home: np.ndarray | None = None  # 휴지 위에서 기다리는 중이면, 거기서 시작 자세로 돌아가는 길
 
     def say(self, text: str) -> None:
         self.note = text
@@ -225,12 +229,21 @@ class CollectTask(Task):
         self.spot = spot
         index, path = yield from self._plan(driver, spot, box)
         if not self.policy:
-            best, areas = yield from self._scout(driver, spot, box, index, path)
+            try:
+                best, areas = yield from self._scout(driver, spot, box, index, path)
+                if self.look_only:
+                    yield from self._measure(driver, box, index, best, areas)
+                else:
+                    path = yield from self._close_in(driver, box, index, best, areas)
+            except TaskFailed:
+                yield from self._go_home(driver)
+                raise
+            yield from self._go_home(driver)
             if self.look_only:
-                yield from self._measure(driver, box, index, best, areas)
                 yield from self._fold(driver)
                 return
-            path = yield from self._close_in(driver, box, index, best, areas)
+            if self.elapsed + len(path) / self.demos[0].fps > FINISH_BY:
+                raise TaskFailed("다시 보느라 오래 걸려서 집으러 가지 않았어요.")
         demo = self.demos[index]
         over = tool(demo.state[demo.release])[:2, 3]
         self.judge = Judge(over if box is None else over + box - demo.box)
@@ -315,7 +328,7 @@ class CollectTask(Task):
 
     def _scout(self, driver: RobotDriver, spot: np.ndarray, box: np.ndarray | None, index: int,
                path: np.ndarray) -> Generator[None, None, tuple[tuple[np.ndarray, str], list[float]]]:
-        """휴지 위와 집기 직전 높이까지 차례로 가서 다시 보고 돌아온다. 집을 자리가 더 바뀌지 않을 때까지 고친다.
+        """휴지 위와 집기 직전 높이까지 차례로 가서 다시 본다. 집을 자리가 더 바뀌지 않을 때까지 고친다.
 
         멀리서는 휴지가 손가락에 가려 몇 cm씩 잘못 보인다. 시연과 같은 자세에서 보고 시연과 비교하면 그런
         오차가 지워진다. 미리 가 보는 것은 기록하지 않아서, 저장되는 동작은 한 번에 이어진다. 마지막에 본 자리와 방법,
@@ -334,17 +347,18 @@ class CollectTask(Task):
             for _ in range(SCOUTS):
                 self.say(f"시연 {index + 1}번으로 {where}까지 가서 다시 봐요")
                 way = path[: frame + 1]
-                yield from self._follow(driver, way)
+                yield from self._go(driver, way, demo.hover)
                 yield from self._pause(0.6)
+                near = best[0] if view == "low_near" else None
                 try:
-                    seen = yield from self._find(driver, self.eyes.locate, "휴지")
+                    seen = yield from self._find(driver, lambda jpeg, q: self.eyes.locate(jpeg, q, near), "휴지")
                     if view == "low_near":
                         seen = yield from self._outline(driver, seen, areas)
                 except TaskFailed:
                     if view == "near":
                         raise
                     seen = None
-                yield from self._follow(driver, way[::-1])
+                yield from self._rise(driver, way, demo.hover)
                 if seen is None:
                     self.say("가까이에서는 휴지가 가려서 앞에서 본 자리로 가요")
                     break
@@ -412,7 +426,7 @@ class CollectTask(Task):
         self, driver: RobotDriver, box: np.ndarray | None, index: int, best: tuple[np.ndarray, str],
         aim: np.ndarray, areas: list[float],
     ) -> Generator[None, None, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
-        """aim이 두 손가락 사이에 오게 내려가서 휴지를 보고 돌아온다. 그리퍼는 벌린 채로 둔다.
+        """aim이 두 손가락 사이에 오게 내려가서 휴지를 보고, 휴지 위로 올라온다. 그리퍼는 벌린 채로 둔다.
 
         그때 두 손가락 사이가 실제로 있던 자리, 본 휴지 자리, 팔이 시킨 자리에서 벗어난 만큼을 돌려준다.
         """
@@ -422,13 +436,13 @@ class CollectTask(Task):
         path = yield from self._reach(driver, box, index, best, aim)
         way = path[: demo.low + int(TWIST_SEC * demo.fps) + 1]
         self.say(f"시연 {index + 1}번으로 휴지를 두 손가락 사이에 두고 다시 봐요")
-        yield from self._follow(driver, way)
+        yield from self._go(driver, way, demo.hover)
         # 따라가기는 끝에 조금 못 미친 자리에서 멈추므로, 마저 가서 본다.
         driver.set_target(dict(zip(NAMES, map(float, way[-1]), strict=True)), fast=True)
         yield from self._pause(0.6)
         between = mouth(self._now(driver))
         seen = yield from self._outline(driver, aim, areas)
-        yield from self._follow(driver, way[::-1])
+        yield from self._rise(driver, way, demo.hover)
         return None if seen is None else (between, seen, between - mouth(way[-1]))
 
     def _reach(self, driver: RobotDriver, box: np.ndarray | None, index: int, best: tuple[np.ndarray, str],
@@ -450,7 +464,7 @@ class CollectTask(Task):
         seen: list[tuple[np.ndarray, float]] = []
         for _ in range(LOOKS * 2):
             jpeg = self.cameras.latest("wrist")
-            found = self.eyes.outline(jpeg, self._now(driver)) if jpeg else None
+            found = self.eyes.outline(jpeg, self._now(driver), spot) if jpeg else None
             if found is not None and np.linalg.norm(found[0] - spot) < SPREAD:
                 seen.append(found)
                 areas.append(found[1])
@@ -459,6 +473,26 @@ class CollectTask(Task):
                 break
             yield from self._pause(0.1)
         return np.median(whole, axis=0) if len(whole) >= LOOKS / 2 else None
+
+    def _go(self, driver: RobotDriver, way: np.ndarray, top: int) -> Iterator[None]:
+        """way를 따라간다. 이미 휴지 위에서 기다리고 있으면 way의 top번째(휴지 위) 자세로 곧장 옮겨 간다."""
+        if self.home is not None:
+            target = driver.read_target()
+            now = np.array([target[n] for n in NAMES])
+            n = max(2, int(np.abs(way[top] - now).max() / ACROSS * self.demos[0].fps) + 1)
+            yield from self._follow(driver, now + (way[top] - now) * np.linspace(0, 1, n)[:, None])
+            way = way[top:]
+        yield from self._follow(driver, way)
+
+    def _rise(self, driver: RobotDriver, way: np.ndarray, top: int) -> Iterator[None]:
+        """온 길로 휴지 위까지만 올라와서 기다린다. 볼 때마다 시작 자세까지 오가면 160초를 넘긴다."""
+        yield from self._follow(driver, way[top:][::-1])
+        self.home = way[: top + 1][::-1]
+
+    def _go_home(self, driver: RobotDriver) -> Iterator[None]:
+        if self.home is not None:
+            yield from self._follow(driver, self.home)
+            self.home = None
 
     def _watch(self, driver: RobotDriver, moving: Iterator[None]) -> Iterator[None]:
         """움직이는 동안 손목 카메라로 휴지를 들고 있는지 본다."""

@@ -34,10 +34,10 @@ class World:
         self.driver, self.spot, self.box, self.held_now = driver, np.array(spot), np.array([0.45, 0.03]), False
         self.demo_spot = np.array(spot) - (0.02, 0.03)
 
-    def locate(self, jpeg, q):
+    def locate(self, jpeg, q, near=None):
         return self.demo_spot if jpeg == b"w" else self.spot  # 시연 파일의 화면은 b"w"다
 
-    def outline(self, jpeg, q):
+    def outline(self, jpeg, q, near=None):
         # 실제로 잰 만큼, 본 자리가 집게를 따라 움직인다
         return self.spot + (FOLLOW * (mouth(q) - self.spot) if between(q) else 0), 0.001
 
@@ -135,7 +135,11 @@ def test_a_few_wrong_looks(lab, wrong, text):
     """네 번에 한 번 엉뚱한 곳을 봐도 되지만, 절반이 그러면 멈춘다."""
     api, world, _ = lab
     count = iter(range(10**6))
-    world.locate = lambda jpeg, q: world.demo_spot if jpeg == b"w" else world.spot + (0.05 * (next(count) % wrong == 0), 0)
+
+    def locate(jpeg, q, near=None):
+        return world.demo_spot if jpeg == b"w" else world.spot + (0.05 * (next(count) % wrong == 0), 0)
+
+    world.locate = locate
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
     assert text in run["log"][-1]["text"] + (run["message"] or ""), run
@@ -146,7 +150,7 @@ def test_looks_again_from_above(lab):
     api, world, demo = lab
     right, start = world.spot.copy(), tool(demo.action[0])[:3, 3]
 
-    def locate(jpeg, q):
+    def locate(jpeg, q, near=None):
         if jpeg == b"w":
             return world.demo_spot
         return right - (0.03, 0) if np.linalg.norm(tool(q)[:3, 3] - start) < 0.03 else right
@@ -164,7 +168,7 @@ def test_looks_around_for_it(lab):
     api, world, demo = lab
     start = demo.action[0]
 
-    def locate(jpeg, q):
+    def locate(jpeg, q, near=None):
         if jpeg == b"w":
             return world.demo_spot
         return None if np.abs(q - start)[:5].max() < 5 else world.spot
@@ -181,7 +185,11 @@ def test_reaches_the_tissue_though_the_seen_spot_follows_the_gripper(lab, ratio,
     """휴지는 그대로인데 본 자리가 집게를 따라 움직여도, 휴지를 두 손가락 사이에 두고 집는다."""
     api, world, demo = lab
     tissue = world.spot + (-0.004, 0.012)  # 위에서 본 자리도 조금 틀렸다
-    world.outline = lambda jpeg, q: (tissue + ratio * (mouth(q) - tissue) if between(q) else world.spot, 0.001)
+
+    def outline(jpeg, q, near=None):
+        return (tissue + ratio * (mouth(q) - tissue) if between(q) else world.spot), 0.001
+
+    world.outline = outline
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
     assert "상자 위에서 놓았어요" in run["log"][-1]["text"], run
@@ -193,7 +201,7 @@ def test_reaches_the_tissue_though_the_seen_spot_follows_the_gripper(lab, ratio,
 def test_stops_when_it_gets_no_closer(lab):
     """옮겨 가도 늘 같은 만큼 떨어져 보이면, 집지 않고 이유를 말한다."""
     api, world, _ = lab
-    world.outline = lambda jpeg, q: (mouth(q) + (0.0, 0.006) if between(q) else world.spot, 0.001)
+    world.outline = lambda jpeg, q, near=None: (mouth(q) + (0.0, 0.006) if between(q) else world.spot, 0.001)
     api.post("/api/collect/start", json={"dataset_id": 1})
     run = finish(api)
     assert run["status"] == "failed" and "가까워지지 않아서 집으러 가지 않았어요" in run["message"], run
@@ -205,7 +213,7 @@ def test_look_only_never_closes_the_gripper(lab):
     api, world, demo = lab
     tissue, opened = world.spot.copy(), []
 
-    def outline(jpeg, q):
+    def outline(jpeg, q, near=None):
         if between(q):
             opened.append(q[5])
         return (tissue + np.array([0.3, 0.67]) * (mouth(q) - tissue) if between(q) else world.spot), 0.001
@@ -239,12 +247,53 @@ def test_remaining_is_bounded_when_the_seen_spot_moves_with_the_gripper():
     assert ratio.max() <= 0.8 and np.linalg.norm(left) < 0.0151
 
 
+def test_waits_above_the_tissue_between_looks(lab):
+    """다시 볼 때마다 시작 자세까지 돌아가지 않는다. 못 집을 때는 돌아와서 끝낸다."""
+    api, world, demo = lab
+    went, looked, move = [], [], world.driver.set_target
+
+    def outline(jpeg, q, near=None):
+        if between(q):
+            looked.append(len(went))
+        return (mouth(q) + (0.0, 0.006) if between(q) else world.spot), 0.001
+
+    def set_target(target, fast=False):
+        went.append(target.get("shoulder_lift"))
+        move(target, fast)
+
+    world.outline, world.driver.set_target = outline, set_target
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    run = finish(api)
+    assert run["status"] == "failed" and len(looked) == 2 * LOOKS, run
+    folded = [v for v in went[looked[0]: looked[-1]] if v is not None and abs(v - demo.action[0][1]) < 20]
+    assert not folded, run
+    now = np.array([world.driver.read_position()[n] for n in NAMES])
+    assert np.abs(now - demo.action[0]).max() < 3
+
+
+def test_looks_close_only_where_it_was_just_seen(lab):
+    """가까이에서는 방금 본 자리를 알려 주고, 멀리서 처음 찾을 때는 알려 주지 않는다."""
+    api, world, demo = lab
+    start, near_by, far = tool(demo.action[0])[:3, 3], [], []
+
+    def locate(jpeg, q, near=None):
+        if jpeg != b"w":
+            (far if np.linalg.norm(tool(q)[:3, 3] - start) < 0.03 else near_by).append(near)
+        return world.demo_spot if jpeg == b"w" else world.spot
+
+    world.locate = locate
+    api.post("/api/collect/start", json={"dataset_id": 1})
+    finish(api)
+    assert all(x is None for x in far) and any(x is not None for x in near_by)
+    assert all(np.linalg.norm(x - world.demo_spot) < 0.05 for x in near_by if x is not None)
+
+
 def test_ignores_pictures_of_a_scrap(lab):
     """다섯 장에 세 장꼴로 휴지의 조각만 보여도, 그 자리로 끌려가지 않는다."""
     api, world, demo = lab
     calls, scraps, whole = [], [], world.outline
 
-    def outline(jpeg, q):
+    def outline(jpeg, q, near=None):
         calls.append(1)
         if between(q) and len(calls) % 5 < 3:
             scraps.append(1)

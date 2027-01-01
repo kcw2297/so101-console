@@ -45,6 +45,20 @@ def test_finds_the_tissue_and_nothing_on_an_empty_floor():
     assert Vision().locate(b"broken", READY) is None
 
 
+@pytest.mark.parametrize("light", [0.6, 0.8, 1.0])
+def test_finds_a_shaded_tissue_only_where_it_was_just_seen(light):
+    """집게 그늘에서 어둡고 흐린 휴지는 방금 본 자리 둘레에서만 찾고, 바닥의 밝기가 달라져도 찾는다."""
+    shaded = floor()
+    cv2.ellipse(shaded, (300, 200), (110, 85), 0, 0, 360, (170, 163, 160), -1)
+    shaded = jpeg((cv2.GaussianBlur(shaded, (41, 41), 0) * light).astype(np.uint8))
+    at = on_floor((300, 200), READY, TISSUE_Z)
+    assert Vision().locate(shaded, READY) is None
+    assert np.linalg.norm(Vision().locate(shaded, READY, at + (0.01, 0)) - at) < 0.004
+    assert np.linalg.norm(Vision().outline(shaded, READY, at)[0] - at) < 0.004
+    assert Vision().locate(shaded, READY, at + (0.05, 0)) is None
+    assert Vision().locate(jpeg((floor() * light).astype(np.uint8)), READY, at) is None
+
+
 def test_finds_the_front_of_the_box():
     q = np.array([-7.0, -98.0, 85.0, 20.0, -6.0, 2.0])
     middle, half = np.array([0.44, 0.03]), np.array([0.0, 0.157 / 2])

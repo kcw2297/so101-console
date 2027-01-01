@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.hardware import HardwareConfig, HardwareDriver
+from app.hardware import FOLDED_REST, HardwareConfig, HardwareDriver
 from app.joints import NAMES, validate_pose
 from app.main import create_app
 from app.robot import Refused
@@ -139,6 +139,59 @@ def test_moves_slowly_and_returns_before_power_off(arm):
     d.power_off(now=False)
     wait(lambda: not d.powered)
     assert abs(f.pos["shoulder_lift"] - 2000) <= 2 and not any(f.torque.values())
+
+
+def fold(f, wrist):
+    for n, v in {"shoulder_lift": -87.0, "elbow_flex": 87.0, "wrist_flex": wrist, "wrist_roll": -8.0}.items():
+        f.pos[n] = counts(n, v)
+
+
+def test_resting_wrist_does_not_creep(arm):
+    """실제 손목처럼 목표에 1.2도 못 미쳐 서고 힘이 빠지면 1도 내려가도, 스무 번 뒤에 같은 각도로 쉰다."""
+    d, f, _ = arm
+    fold(f, 61.45)
+    move, limp = f._move, f.disable_torque
+
+    def short():
+        move()
+        if f.torque["wrist_flex"]:
+            f.pos["wrist_flex"] = f.goal["wrist_flex"] - counts("wrist_flex", 1.2) + 2000
+
+    def sag(num_retry=0):
+        if f.torque["wrist_flex"]:
+            f.pos["wrist_flex"] += counts("wrist_flex", 1.0) - 2000
+        limp(num_retry)
+
+    f._move, f.disable_torque = short, sag
+    rests = []
+    for _ in range(20):
+        d.power_on()
+        d.power_off(now=False)
+        wait(lambda: not d.powered)
+        rests.append(units("wrist_flex", f.pos["wrist_flex"]))
+    assert d.fault is None and max(rests) - min(rests) < 0.3 and abs(rests[-1] - 67.5) < 0.3, rests
+
+
+def test_limp_when_the_folding_wrist_touches_the_floor(arm):
+    d, f, _ = arm
+    fold(f, 58.0)
+    d.power_on()
+    f.stuck.add("wrist_flex")
+    d.power_off(now=False)
+    wait(lambda: not d.powered)
+    assert d.fault is None and abs(units("wrist_flex", f.pos["wrist_flex"]) - 58) < 0.2
+    assert f.goal["wrist_flex"] < counts("wrist_flex", FOLDED_REST["wrist_flex"] + 1)
+
+
+def test_returns_to_where_it_was_when_not_folded(arm):
+    d, f, _ = arm
+    f.pos["wrist_flex"] = counts("wrist_flex", 60.0)
+    d.power_on()
+    d.set_target({"wrist_flex": 40.0})
+    wait(lambda: d.arrived({"wrist_flex": 40.0}))
+    d.power_off(now=False)
+    wait(lambda: not d.powered)
+    assert abs(units("wrist_flex", f.pos["wrist_flex"]) - 60) < 0.2
 
 
 def test_range_is_enforced(arm):

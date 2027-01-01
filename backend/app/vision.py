@@ -4,6 +4,8 @@
 시선이 바닥과 만나는 곳이 휴지 자리다. 위 카메라와 달리 카메라가 밀리거나 돌아가도 다시 맞출 필요가 없다.
 """
 
+from collections.abc import Callable
+
 import numpy as np
 
 from .kinematics import tool
@@ -22,6 +24,9 @@ PURPLE = (112, 85, 30), (140, 255, 255)  # 로봇 손가락의 색 (HSV)
 BOX_WIDTH = 0.157  # 주황색 상자 앞면의 너비 (m)
 BOX_MAX_LIFT = -65.0  # 어깨가 이보다 접혀 있어야 상자를 본다 (도)
 MIN_STEP, MIN_EDGE = 60, 0.78  # 휴지의 테두리는 바닥에 비친 빛보다 뚜렷하다
+# 집게를 가까이 대면 그늘이 져서 휴지가 어둡고 테두리도 흐리다. 방금 본 자리에서 NEAR 안에 있는 것만 볼 때는
+# 기준을 낮추고, 바닥의 밝기(보통 FLOOR_LIGHT)에 맞춰 더 낮추거나 높인다.
+NEAR, NEAR_LEVEL, NEAR_STEP, FLOOR_LIGHT = 0.03, 130, 55, 145
 
 
 def _whiteness(img: np.ndarray, blueness: float = 1.5) -> np.ndarray:
@@ -41,23 +46,33 @@ def _middle(hull: np.ndarray) -> tuple[float, float]:
     return m["m10"] / m["m00"], m["m01"] / m["m00"]
 
 
-def tissue_outline(bgr: np.ndarray) -> np.ndarray | None:
-    """바닥에 놓인 휴지의 테두리 픽셀 (n, 2). 비친 빛에 붙어 한 덩어리로 보이면 푸른 정도를 더 크게 봐서 떼어 낸다."""
+def tissue_outline(bgr: np.ndarray, close: Callable[[tuple[float, float]], bool] | None = None) -> np.ndarray | None:
+    """바닥에 놓인 휴지의 테두리 픽셀 (n, 2). 비친 빛에 붙어 한 덩어리로 보이면 푸른 정도를 더 크게 봐서 떼어 낸다.
+
+    close를 주면 가운데 픽셀이 거기에 맞는 것만 낮은 기준으로 본다.
+    """
     small = cv2.GaussianBlur(cv2.resize(bgr, (320, 240), interpolation=cv2.INTER_AREA), (3, 3), 0)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     finger = cv2.morphologyEx(cv2.inRange(hsv, *PURPLE), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     finger = cv2.dilate(finger, np.ones((7, 7), np.uint8))
     orange = cv2.dilate(cv2.inRange(hsv, (3, 150, 60), (18, 255, 255)), np.ones((9, 9), np.uint8))
+    lowest, min_step = 180.0, float(MIN_STEP)
+    if close is not None:
+        floor = small.max(2)[(finger == 0) & (orange == 0)]
+        light = float(np.clip(np.median(floor) / FLOOR_LIGHT, 0.5, 1.1)) if len(floor) else 1.0
+        lowest, min_step = NEAR_LEVEL * light, NEAR_STEP * light
     best, best_score = None, 0.0
-    for blueness, levels in ((1.5, range(180, 300, 10)), (3.0, range(220, 370, 10))):
+    for blueness, more, top in ((1.5, 0, 300), (3.0, 40, 370)):
         white = _whiteness(small, blueness)
-        for level in levels:
+        for level in range(int(np.ceil((lowest + more) / 10)) * 10, top, 10):
             m = ((white > level) & (finger == 0)).astype(np.uint8) * 255
             m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
             m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
             for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
                 area, hull = cv2.contourArea(c), cv2.convexHull(c)
                 if not 400 <= area <= 24000 or area / max(cv2.contourArea(hull), 1) < 0.7:
+                    continue
+                if close is not None and not close(_middle(2 * hull.astype(np.float32))):
                     continue
                 # 테두리를 따라가며 바로 안쪽이 바로 바깥쪽보다 얼마나 밝은지 본다
                 p = c[:, 0].astype(np.float32)
@@ -75,7 +90,7 @@ def tissue_outline(bgr: np.ndarray) -> np.ndarray | None:
                 d = white[ins[clear][:, 1], ins[clear][:, 0]] - white[out[clear][:, 1], out[clear][:, 0]]
                 step, edge = float(np.median(d)), float((d > 25).mean())
                 in_box = (orange[out[:, 1], out[:, 0]] > 0).mean() > 0.12
-                if step < MIN_STEP or edge < MIN_EDGE or in_box:
+                if step < min_step or edge < MIN_EDGE or in_box:
                     continue
                 score = min(step, 100) * edge * area**0.25
                 if score > best_score:
@@ -150,16 +165,29 @@ class Vision:
         img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
         return img if img is not None and img.shape[:2] == (480, 640) else None
 
-    def locate(self, jpeg: bytes, q: np.ndarray) -> np.ndarray | None:
+    @staticmethod
+    def _hull(img: np.ndarray, q: np.ndarray, near: np.ndarray | None) -> np.ndarray | None:
+        if near is None:
+            return tissue_outline(img)
+
+        def close(pixel: tuple[float, float]) -> bool:
+            at = on_floor(pixel, q, TISSUE_Z)
+            return at is not None and float(np.linalg.norm(at - near)) < NEAR
+
+        return tissue_outline(img, close)
+
+    def locate(self, jpeg: bytes, q: np.ndarray, near: np.ndarray | None = None) -> np.ndarray | None:
+        """휴지의 가운데가 놓인 바닥 자리. 방금 본 자리(near)를 주면 그 둘레에서만, 어두워도 찾는다."""
         img = self._open(jpeg)
-        pixel = find_tissue(img) if img is not None else None
-        xy = on_floor(pixel, q, TISSUE_Z) if pixel else None
+        hull = self._hull(img, q, near) if img is not None else None
+        xy = on_floor(_middle(hull), q, TISSUE_Z) if hull is not None else None
         return xy if xy is not None and 0.15 < xy[0] < 0.45 and abs(xy[1]) < 0.25 else None
 
-    def outline(self, jpeg: bytes, q: np.ndarray) -> tuple[np.ndarray, float] | None:
+    def outline(
+        self, jpeg: bytes, q: np.ndarray, near: np.ndarray | None = None) -> tuple[np.ndarray, float] | None:
         """휴지 테두리의 가운데가 놓인 바닥 자리와, 테두리의 바닥 넓이 (m²)."""
         img = self._open(jpeg)
-        hull = tissue_outline(img) if img is not None else None
+        hull = self._hull(img, q, near) if img is not None else None
         at = on_floor(_middle(hull), q, TISSUE_Z) if hull is not None else None
         if at is None:
             return None
